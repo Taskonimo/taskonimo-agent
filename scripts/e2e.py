@@ -1,0 +1,208 @@
+"""One person, one computer and one task after another. Run by e2e.sh; the standard library only."""
+import http.cookiejar, json, os, pathlib, re, signal, subprocess, sys, time, urllib.error, urllib.request
+
+WORK, BASE, EMAIL, PASSWORD = pathlib.Path(sys.argv[1]).resolve(), *sys.argv[2:5]
+AGENT = WORK / "taskonimo-agent"
+BIN, HOME, REPO = WORK / "bin", WORK / "home", WORK / "shop"
+
+# What stands in for Claude Code. It answers the questions of `connect`, and does what the words in its
+# prompt say. The conversations it "knows" are files, as with the real one.
+CLAUDE = r'''#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+args = sys.argv[1:]
+if args == ["--help"]:
+    print("--json-schema --permission-prompts --strict-mcp-config --session-id"); sys.exit()
+if args[:2] == ["auth", "status"]:
+    print('{"loggedIn": true}'); sys.exit()
+value = lambda name: args[args.index(name) + 1]
+resume = "--resume" in args
+talk = pathlib.Path(__file__).parent / ("talk-" + value("--resume" if resume else "--session-id"))
+if resume and not talk.exists():
+    print("No conversation found", file=sys.stderr); sys.exit(1)
+prompt = sys.stdin.read()
+with talk.open("a") as f:
+    f.write(json.dumps({"prompt": prompt, "resume": resume, "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
+def say(**line): print(json.dumps(line), flush=True)
+def tool(name, **given): say(type="assistant", message={"content": [{"type": "tool_use", "name": name, "input": given}]})
+def end(**answer): say(type="result", subtype="success", is_error=False, result="", structured_output=answer); sys.exit()
+say(type="system", subtype="init")
+if "SLOW" in prompt or "interrupted" in prompt:
+    tool("Bash", command="make", description="Running a long build")
+    if "interrupted" in prompt:
+        end(status="done", message="Finished after the interruption.")
+    subprocess.Popen(["sleep", "600"])  # a child that must not outlive the turn
+    time.sleep(600)
+if not resume:
+    tool("Read", file_path=os.getcwd() + "/app.txt")
+    end(status="needs_input", message="Which colour?", options=["Red", "Blue"])
+pathlib.Path("app.txt").write_text(prompt)
+tool("Edit", file_path=os.getcwd() + "/app.txt")
+subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qam", "colour"], check=True)
+end(status="done", message="The colour is " + prompt.strip(), pull_request_url="https://github.com/acme/shop/pull/7")
+'''
+
+
+class Person:
+    def __init__(self):
+        class Local(http.cookiejar.DefaultCookiePolicy):
+            def return_ok_secure(self, cookie, request):  # localhost is a secure context
+                return True
+        self.http = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(Local())))
+        self.csrf = ""
+        self("GET", "/api/session")
+        self("POST", "/api/session", {"email": EMAIL, "password": PASSWORD})
+
+    def __call__(self, method, path, body=None):
+        req = urllib.request.Request(BASE + path, method=method, data=None if body is None else json.dumps(body).encode())
+        req.add_header("Origin", BASE)
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-CSRF-Token", self.csrf)
+        try:
+            with self.http.open(req) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"{method} {path} -> {e.code} {e.read()[:300]!r}")
+        out = json.loads(raw) if raw else None
+        if isinstance(out, dict) and out.get("csrfToken"):
+            self.csrf = out["csrfToken"]
+        return out
+
+
+def check(what, got, want=True):
+    if got != want:
+        raise SystemExit(f"FAILED: {what}: {got!r}, want {want!r}\n--- agent.log\n{(HOME / 'agent.log').read_text()}")
+    print("ok  ", what)
+
+
+def until(what, look, want, seconds=20):
+    end = time.monotonic() + seconds
+    while (got := look()) != want and time.monotonic() < end:
+        time.sleep(0.1)
+    check(what, got, want)
+
+
+def git(*args, at=REPO):
+    return subprocess.run(["git", *args], cwd=at, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+for d in (BIN, REPO):
+    d.mkdir()
+(BIN / "claude").write_text(CLAUDE)
+# No service manager: the helper of this test must not become a service of whoever runs it.
+for name in ("systemctl", "launchctl", "loginctl", "xdg-open", "open"):
+    (BIN / name).write_text("#!/bin/sh\nexit 1\n")
+for f in BIN.iterdir():
+    f.chmod(0o755)
+ENV = {**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}", "HOME": str(WORK), "TASKONIMO_HOME": str(HOME)}
+git("init", "-qb", "main")
+(REPO / "app.txt").write_text("grey\n")
+git("add", ".")
+git("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "first")
+(REPO / "app.txt").write_text("my unfinished change\n")  # what the person has open must stay
+before = git("status", "--porcelain"), git("rev-parse", "HEAD"), git("branch", "--show-current")
+
+me = Person()
+org = me("POST", "/api/organizations", {"name": "Helper e2e"})["id"]
+project = me("POST", f"/api/organizations/{org}/projects", {"name": "Shop", "abbreviation": "SHP"})["id"]
+
+connect = subprocess.Popen([AGENT, "connect", "--server", BASE], cwd=REPO, env=ENV, stdout=subprocess.PIPE, text=True)
+code = ""
+for line in connect.stdout:
+    if found := re.search(r"Code: (\S+)", line):
+        code = found[1]
+        break
+me("POST", f"/api/me/computers/requests/{code}/approve", {"organizationId": org, "projectId": project})
+connect.communicate(timeout=30)
+check("the config is readable by its owner only", (HOME / "config.json").stat().st_mode & 0o777, 0o600)
+
+
+def start():
+    return subprocess.Popen([AGENT, "run"], env=ENV, start_new_session=True)
+
+
+def give(title):
+    task = me("POST", f"/api/organizations/{org}/projects/{project}/tasks", {"title": title})
+    path = f"/api/organizations/{org}/tasks/{task['id']}/agent"
+    run = me("POST", path + "/runs", {"computerId": None})["id"]
+    return run, lambda: me("GET", path)["runs"][0]
+
+
+def talk(run):
+    file = BIN / f"talk-{run}"
+    return [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+
+
+def messages(run):
+    return me("GET", f"/api/organizations/{org}/agent-runs/{run}/messages")["items"]
+
+
+def act(run, what, body=None):
+    return me("POST", f"/api/organizations/{org}/agent-runs/{run}/{what}", body)
+
+
+helper = start()
+try:
+    run, now = give("Choose a colour")
+    until("the agent asks", lambda: now()["state"], "waiting")
+    question = messages(run)[-1]
+    check("the question has its ready answers", question["options"], ["Red", "Blue"])
+    check("the step names the file inside the project", [m["text"] for m in messages(run) if m["kind"] == "step"], ["app.txt"])
+    act(run, "messages", {"clientId": "a1a1a1a1-0000-4000-8000-000000000001", "text": "Blue"})
+    until("the answer leads to the result", lambda: now()["state"], "ready")
+    turns = talk(run)
+    check("the same conversation went on with the answer", [(t["resume"], t["prompt"]) for t in turns][1:], [(True, "Blue")])
+    result = now()
+    check("the result has its pull request", result["pullRequestUrl"], "https://github.com/acme/shop/pull/7")
+    check("the work is on the run's own branch", git("show", f"{result['branch']}:app.txt"), "Blue")
+    check("the person's own files and branch are as they were", (git("status", "--porcelain"), git("rev-parse", "HEAD"), git("branch", "--show-current")), before)
+    copy = turns[0]["cwd"]
+    act(run, "close")
+    until("the copy is removed after Done", lambda: os.path.exists(copy), False)
+
+    run, now = give("SLOW build")
+    until("a long turn works", lambda: len(talk(run)), 1)
+    until("its step is seen", lambda: len(messages(run)), 1)
+    pid = talk(run)[0]["pid"]
+    group = lambda: subprocess.run(["pgrep", "-g", str(pid)], capture_output=True).returncode == 0
+    act(run, "stop")
+    until("Stop ends the agent with its children", group, False, 10)
+    check("the run is stopped", now()["state"], "stopped")
+
+    run, now = give("SLOW again")
+    until("another long turn works", lambda: len(talk(run)), 1)
+    pid = talk(run)[0]["pid"]
+    os.kill(helper.pid, signal.SIGKILL)
+    helper.wait()
+    check("the agent outlives a killed helper", alive(pid))
+    helper = start()
+    until("the next helper goes on with the turn", lambda: now()["state"], "ready")
+    check("nobody works twice", group(), False)
+    check("the turn went on in the same conversation", [t["resume"] for t in talk(run)], [False, True])
+    check("one result is stored", len([m for m in messages(run) if m["kind"] == "result"]), 1)
+
+    run, now = give("SLOW until disconnected")
+    until("a turn works before the disconnection", lambda: len(talk(run)), 1)
+    pid = talk(run)[0]["pid"]
+    computers = me("GET", "/api/me/computers")
+    computers = computers if isinstance(computers, list) else next(v for v in computers.values() if isinstance(v, list))
+    mine = next(c["id"] for c in computers if any(l["projectId"] == project for l in c["links"]))
+    me("DELETE", f"/api/me/computers/{mine}")
+    until("a disconnected helper ends its agent", group, False, 10)
+    check("and itself", helper.wait(timeout=10), 0)
+    check("the run says why", (now()["state"], now()["private"]["failure"]), ("stopped", "computer_disconnected"))
+    check("the access is forgotten here", json.loads((HOME / "config.json").read_text()).get("token", ""), "")
+    log = (HOME / "agent.log").read_text()
+    check("the log has no conversation", [w for w in ("Which colour", "Blue", "SLOW") if w in log], [])
+finally:
+    if helper.poll() is None:
+        helper.terminate()
+        helper.wait(timeout=15)
+print("all is well")
