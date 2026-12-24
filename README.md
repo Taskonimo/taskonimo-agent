@@ -29,11 +29,25 @@ macOS and Linux, on arm64 and amd64.
 
 `~/.taskonimo/config.json`:
 
-- `permissionMode`: Claude Code's permission mode, `auto` by default. Nobody is there to answer a permission
-  question, so whatever the mode would ask about is refused.
+- `permissionMode`: Claude Code's permission mode, `auto` by default. See [Questions and permissions](#questions-and-permissions).
 - `ownMcpServers`: `true` lets the agent use the MCP servers you set up in Claude Code. `false` by default, because the
   agent works unattended and reads text written by other people.
 - `model`: the model to use; empty means your own default.
+
+## Questions and permissions
+
+These are two different things:
+
+- **Questions about the task** always reach you. The agent stops, its question appears in the task in Taskonimo, and it
+  goes on from the same place after your answer. No setting here changes that.
+- **Permission prompts of Claude Code** ("may I run this command?") have nobody to answer them, because the agent works
+  unattended. The permission mode decides what is allowed, and whatever it would ask about is refused. A refusal does
+  not end the task: the agent looks for another way, and is told to say in the task what was refused when it cannot do
+  without it.
+
+A reply in the task may not be enough to allow a refused action. To allow it, either add a permission for it to your
+Claude Code settings, or choose "Open in terminal" in the task, confirm the action there and press "Continue" in
+Taskonimo.
 
 ## Development
 
