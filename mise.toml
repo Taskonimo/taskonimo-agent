@@ -1,0 +1,14 @@
+[tools]
+go = "1.27.4"
+
+[tasks.build]
+description = "Build the helper for this computer"
+run = "go build -trimpath -o bin/taskonimo-agent ."
+
+[tasks.release]
+description = "Build the four files of a release and their checksums into dist/"
+run = "scripts/release.sh"
+
+[tasks.test]
+description = "Run the tests"
+run = ["go vet ./...", "go test ./..."]
