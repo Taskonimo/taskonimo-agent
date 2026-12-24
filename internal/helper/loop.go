@@ -264,7 +264,6 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer) Outcome 
 		}
 	}
 	save()
-	j.box.place(place.Work, place.Branch)
 
 	mcp, err := h.Home.mcpFile(c.Run, c.MCP.URL, c.MCP.Token)
 	defer func() { _ = os.Remove(mcp) }()
@@ -277,9 +276,14 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer) Outcome 
 		o = Turn{
 			Claude: h.Config.Claude, Path: h.Config.Path, Copy: place, Run: c.Run, Resume: s.Opened,
 			Prompt: prompt(c, s), Instructions: c.Instructions, MCPConfig: mcp, Config: h.Config, Silence: h.Silence, Grace: h.Grace,
-			OnStart:  func(pid int) { s.PID = pid; save() },
-			OnOpened: func() { s.Opened, s.Turn = true, c.Turn; save() },
-			OnStep:   j.box.step,
+			OnStart: func(pid int) { s.PID = pid; save() },
+			OnOpened: func() {
+				s.Opened, s.Turn = true, c.Turn
+				save()
+				// Only now: with a folder Taskonimo offers "Open in terminal", which needs the conversation.
+				j.box.place(place.Work, place.Branch)
+			},
+			OnStep: j.box.step,
 		}.Do(ctx)
 		// What is written down here and what the agent has can differ after a crash.
 		if !o.NoConversation && !o.Exists {

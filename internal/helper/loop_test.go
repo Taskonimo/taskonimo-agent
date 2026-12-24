@@ -215,7 +215,9 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 // scripted is a fake agent that does what the file "next" of its folder says, and keeps the prompts.
-const scripted = `cat >> "$DIR/prompts"; echo "
+// With a file "dead" it ends at once.
+const scripted = `[ -e "$DIR/dead" ] && exit 1
+cat >> "$DIR/prompts"; echo "
 ---" >> "$DIR/prompts"; echo "$@" | tail -c 60 >> "$DIR/calls"
 echo '{"type":"system","subtype":"init"}'
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"SECRET","description":"Run the tests"}}]}}'
@@ -445,6 +447,22 @@ echo '{"type":"system","subtype":"init"}'
 		t.Errorf("%d prompts: %v", len(files), asked)
 	}
 	until(t, "both written down", func() bool { return h.loadRun(runA).Opened && h.loadRun(runB).Opened })
+}
+
+// TestNoFolderWithoutConversation: with a folder Taskonimo offers "Open in terminal", so an agent
+// that ended before its conversation began reports none.
+func TestNoFolderWithoutConversation(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	if err := os.WriteFile(h.path("dead"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startHelper(t, h, s)
+	s.give(runA, "WEB-42")
+	until(t, "a failure", func() bool { return s.run(runA).state == "failed" })
+	if r := s.run(runA); r.workdir != "" {
+		t.Errorf("folder %q was reported, but there is no conversation to open there", r.workdir)
+	}
 }
 
 // TestRefusedAnswer: an answer the server does not take becomes a plain failure, so the person does
