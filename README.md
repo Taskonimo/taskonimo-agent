@@ -39,3 +39,7 @@ macOS and Linux, on arm64 and amd64.
 
 `mise run test`, `mise run build`. The messages exchanged with the server are in `internal/proto/testdata`, a copy of
 `api/agent/examples` of the Taskonimo repository.
+
+## License
+
+[MIT](LICENSE)
