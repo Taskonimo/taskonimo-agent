@@ -14,6 +14,20 @@ A small program for your own computer. It takes the tasks you give to an agent i
 
 It uses the Go standard library only.
 
+## Connecting a computer
+
+Run this in the folder of your project, a Git repository, with Claude Code installed and signed in (the page "AI agents" in Taskonimo shows it for your server):
+
+```sh
+curl -fsSL https://app.taskonimo.com/agent | sh
+```
+
+The terminal shows a link and a short code. Open the link in the browser where you are signed in to Taskonimo, compare
+the code, choose the project and approve the connection. The program then gets an access key of its own, for this computer only; you can
+revoke it on the page "AI agents" at any time.
+
+**The program never asks for your Taskonimo password.** Do not type it into a terminal, whatever asks for it.
+
 ## Commands
 
 | Command | Does |
@@ -53,6 +67,10 @@ Taskonimo.
 
 `mise run test`, `mise run build`. The messages exchanged with the server are in `internal/proto/testdata`, a copy of
 `api/agent/examples` of the Taskonimo repository.
+
+`scripts/e2e.sh` tests the program against a local Taskonimo server. It takes the password of a throwaway test account,
+because it signs in and approves the connection in place of a person. It is not needed to use the program and is not
+part of the releases; never give it the password of a real account.
 
 ## License
 
