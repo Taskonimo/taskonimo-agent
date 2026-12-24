@@ -1,0 +1,22 @@
+{
+  "computer": {
+    "id": "0b8f2b6e-22a5-4d3c-8a0f-3a4c7d1e2f30",
+    "name": "ada-laptop"
+  },
+  "links": [
+    {
+      "id": "9d1f7c40-1c1d-4c67-9d0b-6d7f0c3b2a11",
+      "folder": "/Users/ada/code/web",
+      "project": {
+        "id": "3c2b1a09-8f7e-4d6c-9b5a-493827160504",
+        "key": "WEB",
+        "name": "Website"
+      }
+    }
+  ],
+  "working": "5f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c01",
+  "ended": [
+    "5f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c02"
+  ],
+  "claimable": true
+}

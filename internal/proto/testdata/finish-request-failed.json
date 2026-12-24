@@ -1,0 +1,11 @@
+{
+  "turn": 2,
+  "clientId": "a1a1a1a1-0000-4000-8000-000000000005",
+  "status": "failed",
+  "message": "",
+  "options": [],
+  "pullRequestUrl": "",
+  "branch": "",
+  "failure": "not_signed_in",
+  "failureDetail": "Claude Code is not signed in on this computer."
+}

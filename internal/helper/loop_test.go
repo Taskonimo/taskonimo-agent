@@ -1,0 +1,529 @@
+package helper
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
+)
+
+// fakeServer keeps runs as Taskonimo does: queued runs are claimed one by one, a claim is repeated
+// while the turn lasts, and reports carry ids that count once.
+type fakeServer struct {
+	*httptest.Server
+	t      *testing.T
+	folder string
+
+	mu       sync.Mutex
+	queue    []*fakeRun
+	runs     map[string]*fakeRun
+	working  string
+	streams  map[chan struct{}]bool
+	syncs    int
+	revoked  bool
+	loseOne  map[string]bool // the next answer of this kind gets lost after it was done
+	refuse   string          // a message the server does not take
+	offline  bool
+	gotProto map[string]bool
+}
+
+type fakeRun struct {
+	id, key  string
+	turn     int
+	messages []string
+	state    string
+	steps    map[string]proto.Step
+	order    []string
+	ends     []proto.FinishRequest
+	workdir  string
+	branch   string
+}
+
+func newFakeServer(t *testing.T, folder string) *fakeServer {
+	s := &fakeServer{t: t, folder: folder, runs: map[string]*fakeRun{}, streams: map[chan struct{}]bool{}, loseOne: map[string]bool{}, gotProto: map[string]bool{}}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(func() { s.CloseClientConnections(); s.Close() })
+	return s
+}
+
+func (s *fakeServer) give(id, key string, messages ...string) {
+	s.mu.Lock()
+	r := s.runs[id]
+	if r == nil {
+		r = &fakeRun{id: id, key: key, steps: map[string]proto.Step{}}
+		s.runs[id] = r
+	}
+	r.state, r.messages = "queued", messages
+	s.queue = append(s.queue, r)
+	s.mu.Unlock()
+	s.signal()
+}
+
+func (s *fakeServer) signal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.streams {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// set changes the server from outside and signals.
+func (s *fakeServer) set(f func()) {
+	s.mu.Lock()
+	f()
+	s.mu.Unlock()
+	s.signal()
+}
+
+func (s *fakeServer) run(id string) fakeRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := *s.runs[id]
+	r.ends = append([]proto.FinishRequest(nil), r.ends...)
+	return r
+}
+
+func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.gotProto[r.Header.Get(proto.Header)] = true
+	if s.offline {
+		s.mu.Unlock()
+		panic(http.ErrAbortHandler)
+	}
+	if s.revoked || r.Header.Get("Authorization") != "Bearer token" {
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Path == "/agent/v1/stream" {
+		c := make(chan struct{}, 1)
+		s.streams[c] = true
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		for {
+			if _, err := io.WriteString(w, "data: {\"type\":\"look\"}\n\n"); err != nil {
+				return
+			}
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-c:
+			case <-r.Context().Done():
+				s.mu.Lock()
+				delete(s.streams, c)
+				s.mu.Unlock()
+				return
+			}
+		}
+	}
+	defer s.mu.Unlock()
+	body, _ := io.ReadAll(r.Body)
+	answer := func(kind string, v any) {
+		if s.loseOne[kind] {
+			delete(s.loseOne, kind)
+			panic(http.ErrAbortHandler)
+		}
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	part := strings.Split(strings.TrimPrefix(r.URL.Path, "/agent/v1/"), "/")
+	switch part[0] {
+	case "sync":
+		s.syncs++
+		var in proto.SyncRequest
+		_ = json.Unmarshal(body, &in)
+		out := proto.SyncAnswer{Claimable: s.working == "" && len(s.queue) > 0, Ended: []string{}}
+		if s.working != "" {
+			out.Working = &s.working
+		}
+		for _, k := range in.Known {
+			if run := s.runs[k]; run == nil || run.state == "closed" {
+				out.Ended = append(out.Ended, k)
+			}
+		}
+		answer("sync", out)
+	case "claim":
+		if s.working == "" {
+			if len(s.queue) == 0 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next := s.queue[0]
+			s.queue = s.queue[1:]
+			next.turn++
+			next.state, s.working = "working", next.id
+		}
+		run := s.runs[s.working]
+		out := proto.ClaimAnswer{Run: run.id, Turn: run.turn, First: run.turn == 1, Messages: run.messages, Brief: "BRIEF", Instructions: "RULES"}
+		out.Task.Key, out.Link.Folder, out.MCP.URL, out.MCP.Token = run.key, s.folder, s.URL+"/mcp", "run-token"
+		answer("claim", out)
+	case "runs":
+		run := s.runs[part[1]]
+		if run == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if part[2] == "progress" {
+			var in proto.ProgressRequest
+			_ = json.Unmarshal(body, &in)
+			current := s.working == run.id && in.Turn == run.turn
+			if current {
+				if in.Workdir != "" {
+					run.workdir, run.branch = in.Workdir, in.Branch
+				}
+				for _, st := range in.Steps {
+					if _, known := run.steps[st.ClientID]; !known {
+						run.steps[st.ClientID] = st
+						run.order = append(run.order, st.Step+" "+st.Detail)
+					}
+				}
+			}
+			answer("progress", proto.ProgressAnswer{Current: current})
+			return
+		}
+		var in proto.FinishRequest
+		_ = json.Unmarshal(body, &in)
+		if s.refuse != "" && in.Message == s.refuse {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		for _, e := range run.ends {
+			if e.ClientID == in.ClientID {
+				answer("finish", proto.FinishAnswer{State: run.state})
+				return
+			}
+		}
+		if s.working != run.id || in.Turn != run.turn {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		run.ends, run.state, s.working = append(run.ends, in), in.Status, ""
+		answer("finish", proto.FinishAnswer{State: run.state})
+	}
+}
+
+// scripted is a fake agent that does what the file "next" of its folder says, and keeps the prompts.
+const scripted = `cat >> "$DIR/prompts"; echo "
+---" >> "$DIR/prompts"; echo "$@" | tail -c 60 >> "$DIR/calls"
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"SECRET","description":"Run the tests"}}]}}'
+. "$DIR/next"`
+
+func startHelper(t *testing.T, h Home, s *fakeServer) (stop func() error) {
+	t.Helper()
+	dir := string(h)
+	c := Config{Server: s.URL, Token: "token", Claude: fakeClaude(t, "DIR='"+dir+"'\n"+scripted), PermissionMode: "auto"}
+	p := NewHelper(h, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.Every, p.Report, p.Retry, p.Grace = 300*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 300*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+	var once sync.Once
+	var err error
+	stop = func() error {
+		once.Do(func() {
+			cancel()
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				err = fmt.Errorf("the helper does not end")
+			}
+		})
+		return err
+	}
+	t.Cleanup(func() { _ = stop() })
+	return stop
+}
+
+func next(t *testing.T, h Home, script string) {
+	t.Helper()
+	if err := os.WriteFile(h.path("next"), []byte(script+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func until(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if f() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+func text(h Home, name string) string {
+	b, _ := os.ReadFile(h.path(name))
+	return string(b)
+}
+
+const (
+	answerDone     = `{"status":"done","message":"Fixed"}`
+	answerQuestion = `{"status":"needs_input","message":"Which?","options":["a","b"]}`
+)
+
+// TestQuestionAnswerResult is the whole way of one task, with every answer of the server lost once.
+func TestQuestionAnswerResult(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	before := personal(t, repo)
+	s := newFakeServer(t, repo)
+	for _, k := range []string{"sync", "claim", "progress", "finish"} {
+		s.loseOne[k] = true
+	}
+	next(t, h, result(answerQuestion))
+	startHelper(t, h, s)
+	s.give(runA, "WEB-42")
+	until(t, "a question", func() bool { return s.run(runA).state == "waiting" })
+	r := s.run(runA)
+	if len(r.ends) != 1 || r.ends[0].Message != "Which?" || len(r.ends[0].Options) != 2 || r.ends[0].Branch != "taskonimo/web-42" || r.branch != "taskonimo/web-42" {
+		t.Errorf("%+v", r)
+	}
+	if strings.Join(r.order, "|") != "ran Run the tests" {
+		t.Errorf("steps %q", r.order)
+	}
+	first := r.workdir
+
+	next(t, h, `cat a.txt > "$DIR/a"; echo two > a.txt; git commit -qam two; git checkout -qb better; `+result(answerDone))
+	s.set(func() { s.loseOne["finish"] = true })
+	s.give(runA, "WEB-42", "Take a.", "And b.")
+	until(t, "a result", func() bool { return s.run(runA).state == "ready" })
+	r = s.run(runA)
+	if len(r.ends) != 2 || r.ends[1].Turn != 2 || r.ends[1].Branch != "better" || r.workdir != first {
+		t.Errorf("%+v", r)
+	}
+	prompts := text(h, "prompts")
+	if !strings.Contains(prompts, "BRIEF") || !strings.HasSuffix(strings.TrimSpace(prompts), "---\nTake a.\n\nAnd b.\n---") {
+		t.Errorf("prompts:\n%s", prompts)
+	}
+	if calls := strings.Split(strings.TrimSpace(text(h, "calls")), "\n"); len(calls) != 2 || !strings.HasSuffix(calls[0], "--session-id "+runA) || !strings.HasSuffix(calls[1], "--resume "+runA) {
+		t.Errorf("calls %q", calls)
+	}
+	if left, _ := filepath.Glob(h.path("*", "*.mcp")); len(left) != 0 {
+		t.Errorf("the access of the turn is still on the disk: %v", left)
+	}
+
+	// Closed: the copy goes, the branch stays, and the person's own copy never changed.
+	s.set(func() { s.runs[runA].state = "closed" })
+	until(t, "the copy is gone", func() bool { _, err := os.Stat(first); return os.IsNotExist(err) && len(h.knownRuns()) == 0 })
+	if got := sh(t, repo, "git show better:a.txt"); got != "two" {
+		t.Errorf("the branch has %q", got)
+	}
+	if after := personal(t, repo); after != before {
+		t.Errorf("the person's copy changed:\n%s", after)
+	}
+	if !s.gotProto["1"] || len(s.gotProto) != 1 {
+		t.Errorf("protocols %v", s.gotProto)
+	}
+}
+
+// TestStop: a run that is no longer this computer's ends at once, and nothing is reported of it. The
+// next one starts.
+func TestStop(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	next(t, h, `echo $$ > "$DIR/pid"; sleep 60`)
+	startHelper(t, h, s)
+	s.give(runA, "WEB-1")
+	until(t, "it works", func() bool { return text(h, "pid") != "" })
+	pid := strings.TrimSpace(text(h, "pid"))
+	next(t, h, result(answerDone))
+	s.give(runB, "WEB-2")
+	s.set(func() { s.working = ""; s.runs[runA].state = "stopped" })
+	until(t, "the next one is done", func() bool { return s.run(runB).state == "ready" })
+	if alive(pid) {
+		t.Error("the stopped agent is still there")
+	}
+	if n := len(s.run(runA).ends); n != 0 {
+		t.Errorf("%d reports of a stopped run", n)
+	}
+}
+
+// TestRestart: a helper that is ended in the middle leaves the turn open; the next one goes on with
+// the same conversation and says that the work was interrupted.
+func TestRestart(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	next(t, h, `echo $$ > "$DIR/pid"; sleep 60`)
+	stop := startHelper(t, h, s)
+	s.give(runA, "WEB-1", "Hurry")
+	until(t, "it works", func() bool { return text(h, "pid") != "" })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(s.run(runA).ends); n != 0 || alive(strings.TrimSpace(text(h, "pid"))) {
+		t.Errorf("%d reports, agent alive %v", n, alive(strings.TrimSpace(text(h, "pid"))))
+	}
+	next(t, h, result(answerDone))
+	startHelper(t, h, s)
+	until(t, "a result", func() bool { return s.run(runA).state == "ready" })
+	if r := s.run(runA); r.turn != 1 || len(r.ends) != 1 {
+		t.Errorf("%+v", r)
+	}
+	if p := text(h, "prompts"); !strings.Contains(p, "interrupted") || strings.Count(p, "Hurry") != 2 {
+		t.Errorf("prompts:\n%s", p)
+	}
+}
+
+// TestResultWithoutConnection: the result is ready while the server cannot be reached and the
+// computer restarts; it arrives once, and the agent does not work again.
+func TestResultWithoutConnection(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	next(t, h, `until [ -e "$DIR/go" ]; do sleep 0.05; done; `+result(answerDone))
+	stop := startHelper(t, h, s)
+	s.give(runA, "WEB-1")
+	until(t, "it works", func() bool { return text(h, "prompts") != "" })
+	s.set(func() { s.offline = true })
+	s.CloseClientConnections()
+	if err := os.WriteFile(h.path("go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the result is on the disk", func() bool { return strings.Contains(text(h, "outbox/"+runA+".json"), "Fixed") })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	startHelper(t, h, s)
+	time.Sleep(200 * time.Millisecond)
+	s.set(func() { s.offline = false })
+	until(t, "the result", func() bool { return s.run(runA).state == "ready" })
+	until(t, "an empty outbox", func() bool { return len(h.outboxes()) == 0 })
+	if r := s.run(runA); len(r.ends) != 1 || len(r.order) != 1 || strings.Count(text(h, "prompts"), "---") != 1 {
+		t.Errorf("%+v, prompts %q", r, text(h, "prompts"))
+	}
+}
+
+// TestLostConversation: the agent does not know the conversation, or has it although this computer
+// did not write that down. Both go on.
+func TestLostConversation(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	if err := h.saveRun(runState{Run: runA, Opened: true, Turn: 1}); err != nil {
+		t.Fatal(err)
+	}
+	dir := string(h)
+	claude := fakeClaude(t, `DIR='`+dir+`'; cat > "$DIR/prompt-$PPID-$(ls "$DIR" | grep -c prompt)"
+case "$*" in
+*"--resume `+runA+`") echo "No conversation found with session ID: `+runA+`" >&2; exit 1 ;;
+*"--session-id `+runB+`") echo "Error: Session ID `+runB+` is already in use." >&2; exit 1 ;;
+esac
+echo '{"type":"system","subtype":"init"}'
+`+result(answerDone))
+	p := NewHelper(h, Config{Server: s.URL, Token: "token", Claude: claude, PermissionMode: "auto"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.Report, p.Retry = 20*time.Millisecond, 20*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = p.Run(ctx) }()
+	s.give(runA, "WEB-1", "Hurry")
+	s.give(runB, "WEB-2")
+	for _, r := range []string{runA, runB} {
+		until(t, "a result of "+r, func() bool { return s.run(r).state == "ready" })
+	}
+	files, _ := filepath.Glob(h.path("prompt-*"))
+	asked := map[string]int{}
+	for _, f := range files {
+		switch p := text(h, filepath.Base(f)); {
+		case strings.Contains(p, "interrupted"):
+			asked["interrupted"]++
+		case strings.Contains(p, "BRIEF"):
+			asked["whole"]++
+		}
+	}
+	// WEB-1: the interrupted turn, then the whole task; WEB-2: the whole task, then only "go on".
+	if len(files) != 4 || asked["interrupted"] != 1 || asked["whole"] != 2 {
+		t.Errorf("%d prompts: %v", len(files), asked)
+	}
+	until(t, "both written down", func() bool { return h.loadRun(runA).Opened && h.loadRun(runB).Opened })
+}
+
+// TestRefusedAnswer: an answer the server does not take becomes a plain failure, so the person does
+// not wait for ever.
+func TestRefusedAnswer(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	s.refuse = "Fixed"
+	next(t, h, result(answerDone))
+	startHelper(t, h, s)
+	s.give(runA, "WEB-1")
+	until(t, "a failure", func() bool { return s.run(runA).state == "failed" })
+	if e := s.run(runA).ends; len(e) != 1 || e[0].Failure != "no_answer" {
+		t.Errorf("%+v", e)
+	}
+}
+
+// TestRevoked: a disconnected computer ends its work and says so.
+func TestRevoked(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	next(t, h, `echo $$ > "$DIR/pid"; sleep 60`)
+	c := Config{Server: s.URL, Token: "token", Claude: fakeClaude(t, "DIR='"+string(h)+"'\n"+scripted), PermissionMode: "auto"}
+	p := NewHelper(h, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.Every, p.Retry, p.Grace = 200*time.Millisecond, 20*time.Millisecond, 300*time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- p.Run(context.Background()) }()
+	s.give(runA, "WEB-1")
+	until(t, "it works", func() bool { return text(h, "pid") != "" })
+	s.set(func() { s.revoked = true })
+	select {
+	case err := <-done:
+		if err != ErrRevoked {
+			t.Errorf("err %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("the helper goes on")
+	}
+	if alive(strings.TrimSpace(text(h, "pid"))) {
+		t.Error("the agent goes on")
+	}
+}
+
+// TestManySteps: more steps than one report holds arrive all, in order, equal neighbours once.
+func TestManySteps(t *testing.T) {
+	h := newHome(t)
+	s := newFakeServer(t, "")
+	s.give(runA, "WEB-1")
+	s.mu.Lock()
+	s.working, s.runs[runA].turn = runA, 1
+	s.mu.Unlock()
+	b := h.newOutbox(runA, 1)
+	want := []string{}
+	for i := range 250 {
+		b.step("read", fmt.Sprint(i))
+		b.step("read", fmt.Sprint(i))
+		want = append(want, fmt.Sprint("read ", i))
+	}
+	if err := b.deliver(context.Background(), NewClient(s.URL, "token")); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.run(runA).order; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("%d steps: %v", len(got), got)
+	}
+	for range maxWaitingSteps + 5 {
+		b.step("read", newID())
+	}
+	if n := len(b.copyOf().Steps); n != maxWaitingSteps {
+		t.Errorf("%d steps wait", n)
+	}
+}
+
+// TestResultIsWrittenFirst: the end of a turn is on the disk before anything is sent.
+func TestResultIsWrittenFirst(t *testing.T) {
+	h := newHome(t)
+	if err := h.newOutbox(runA, 3).finish(proto.FinishRequest{Turn: 3, Message: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	if left := h.outboxes(); len(left) != 1 || left[0].data.Finish == nil || left[0].data.Finish.Message != "Fixed" || left[0].data.Turn != 3 {
+		t.Errorf("%+v", left)
+	}
+}

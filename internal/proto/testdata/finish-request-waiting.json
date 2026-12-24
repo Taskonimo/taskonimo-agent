@@ -1,0 +1,14 @@
+{
+  "turn": 2,
+  "clientId": "a1a1a1a1-0000-4000-8000-000000000003",
+  "status": "waiting",
+  "message": "Which address should people land on?",
+  "options": [
+    "The board",
+    "My tasks"
+  ],
+  "pullRequestUrl": "",
+  "branch": "taskonimo/web-42",
+  "failure": "",
+  "failureDetail": ""
+}

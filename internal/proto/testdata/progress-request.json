@@ -1,0 +1,17 @@
+{
+  "turn": 2,
+  "workdir": "/Users/ada/.taskonimo/worktrees/web-WEB-42-5f0c1a52",
+  "branch": "taskonimo/web-42",
+  "steps": [
+    {
+      "clientId": "a1a1a1a1-0000-4000-8000-000000000001",
+      "step": "edited",
+      "detail": "src/login.ts"
+    },
+    {
+      "clientId": "a1a1a1a1-0000-4000-8000-000000000002",
+      "step": "ran",
+      "detail": "Run the tests"
+    }
+  ]
+}

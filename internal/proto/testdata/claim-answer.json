@@ -1,0 +1,22 @@
+{
+  "run": "5f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c01",
+  "turn": 2,
+  "first": false,
+  "task": {
+    "key": "WEB-42",
+    "title": "Fix the login redirect"
+  },
+  "link": {
+    "id": "9d1f7c40-1c1d-4c67-9d0b-6d7f0c3b2a11",
+    "folder": "/Users/ada/code/web"
+  },
+  "messages": [
+    "Keep the old address working too."
+  ],
+  "brief": "{\"task\":{\"key\":\"WEB-42\"}}",
+  "instructions": "You work on the Taskonimo task WEB-42.",
+  "mcp": {
+    "url": "https://app.taskonimo.com/mcp",
+    "token": "tkm_run_k7S2x0H2vQm0b1bC3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+  }
+}

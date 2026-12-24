@@ -1,0 +1,129 @@
+package helper
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// Home is the helper's own folder, ~/.taskonimo.
+type Home string
+
+// FindHome is $TASKONIMO_HOME, else ~/.taskonimo, made if missing and closed to other people.
+func FindHome() (Home, error) {
+	dir := os.Getenv("TASKONIMO_HOME")
+	if dir == "" {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(user, ".taskonimo")
+	}
+	for _, d := range []string{dir, filepath.Join(dir, "runs"), filepath.Join(dir, "outbox"), filepath.Join(dir, "worktrees")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return Home(dir), os.Chmod(dir, 0o700)
+}
+
+func (h Home) path(parts ...string) string {
+	return filepath.Join(append([]string{string(h)}, parts...)...)
+}
+
+// Config is config.json: the connection, and what the agent may do here. Only this file decides the
+// latter; nothing the server sends can change it.
+type Config struct {
+	Server string `json:"server"`
+	Token  string `json:"token"`
+	Claude string `json:"claude"`
+	Path   string `json:"path"` // PATH of the shell that connected: a service starts with a poor one
+
+	PermissionMode string `json:"permissionMode"`
+	OwnMCPServers  bool   `json:"ownMcpServers"`
+	Model          string `json:"model"`
+}
+
+// LoadConfig answers an empty config with the defaults when there is none yet.
+func (h Home) LoadConfig() (Config, error) {
+	c := Config{}
+	err := readJSON(h.path("config.json"), &c)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	if c.PermissionMode == "" {
+		c.PermissionMode = "auto"
+	}
+	return c, err
+}
+
+func (h Home) SaveConfig(c Config) error { return writeJSON(h.path("config.json"), c) }
+
+// Lock allows one working helper per person. The lock ends with the process.
+func (h Home) Lock() (release func(), err error) {
+	f, err := os.OpenFile(h.path("lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, errors.New("another taskonimo-agent is already running on this computer")
+	}
+	return func() { _ = f.Close() }, nil
+}
+
+func readJSON(path string, v any) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+// writeJSON replaces the file in one step, readable by its owner only.
+func writeJSON(path string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*") // mode 0600
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = f.Write(append(raw, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func newID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// cut shortens a text to n characters.
+func cut(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}

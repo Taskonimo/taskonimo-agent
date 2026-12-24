@@ -1,0 +1,11 @@
+{
+  "turn": 2,
+  "clientId": "a1a1a1a1-0000-4000-8000-000000000004",
+  "status": "ready",
+  "message": "Fixed the redirect; the tests pass.",
+  "options": [],
+  "pullRequestUrl": "https://github.com/acme/web/pull/7",
+  "branch": "taskonimo/web-42",
+  "failure": "",
+  "failureDetail": ""
+}
