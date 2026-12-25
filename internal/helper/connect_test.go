@@ -60,7 +60,7 @@ func newConnectServer(t *testing.T, polls ...string) *connectServer {
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": p, "token": map[string]string{"approved": "new-token"}[p]})
 		case "/agent/v1/sync":
 			if s.revoked && r.Header.Get("Authorization") != "Bearer new-token" {
-				w.WriteHeader(http.StatusUnauthorized)
+				deny(w, http.StatusUnauthorized, "unauthenticated")
 				return
 			}
 			_ = json.NewEncoder(w).Encode(proto.SyncAnswer{Links: s.links})

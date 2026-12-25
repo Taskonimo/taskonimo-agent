@@ -26,7 +26,7 @@ var (
 // StatusError is any other refusal of the server.
 type StatusError struct {
 	Status     int
-	Code       string
+	Code       string // empty when the answer is not Taskonimo's, such as a page of a proxy in front of it
 	RetryAfter time.Duration
 }
 
@@ -34,10 +34,12 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("the server answered %d %s", e.Status, e.Code)
 }
 
-// refused says that the server understood the request and will answer the same next time.
+// refused says that the server understood the request and will answer the same next time. Taskonimo
+// names a code with every refusal; without one somebody else answered in its place, for example while
+// it is being replaced by a new version, and the request must be sent again.
 func refused(err error) bool {
 	var s *StatusError
-	return errors.As(err, &s) && s.Status >= 400 && s.Status < 500 && s.Status != http.StatusTooManyRequests && s.Status != http.StatusRequestTimeout
+	return errors.As(err, &s) && s.Code != "" && s.Status >= 400 && s.Status < 500 && s.Status != http.StatusTooManyRequests && s.Status != http.StatusRequestTimeout
 }
 
 // Client speaks to one server.
@@ -99,14 +101,14 @@ func (c *Client) request(ctx context.Context, method, path string, body any) (*h
 		return res, nil
 	}
 	defer func() { _ = res.Body.Close() }()
-	switch res.StatusCode {
-	case http.StatusUnauthorized:
-		return nil, ErrRevoked
-	case http.StatusUpgradeRequired:
-		return nil, ErrUpdateNeeded
-	}
 	var e proto.ErrorAnswer
 	_ = json.NewDecoder(io.LimitReader(res.Body, 1<<16)).Decode(&e)
+	switch {
+	case res.StatusCode == http.StatusUnauthorized && e.Error != "":
+		return nil, ErrRevoked
+	case res.StatusCode == http.StatusUpgradeRequired && e.Error != "":
+		return nil, ErrUpdateNeeded
+	}
 	secs, _ := strconv.Atoi(res.Header.Get("Retry-After"))
 	return nil, &StatusError{Status: res.StatusCode, Code: e.Error, RetryAfter: time.Duration(secs) * time.Second}
 }
