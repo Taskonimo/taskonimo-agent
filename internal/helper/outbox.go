@@ -184,7 +184,7 @@ func (b *outbox) sent(batch []proto.Step, workdir string) {
 
 func over(err error) bool {
 	var s *StatusError
-	return errors.As(err, &s) && (s.Status == http.StatusNotFound || s.Status == http.StatusConflict)
+	return refused(err) && errors.As(err, &s) && (s.Status == http.StatusNotFound || s.Status == http.StatusConflict)
 }
 
 // runState is what this computer remembers of a run, in runs/<id>.json.

@@ -35,6 +35,8 @@ type fakeServer struct {
 	loseOne  map[string]bool // the next answer of this kind gets lost after it was done
 	refuse   string          // a message the server does not take
 	offline  bool
+	proxy    int // the status a proxy answers with in place of the server
+	proxied  map[string]int
 	gotProto map[string]bool
 }
 
@@ -51,7 +53,7 @@ type fakeRun struct {
 }
 
 func newFakeServer(t *testing.T, folder string) *fakeServer {
-	s := &fakeServer{t: t, folder: folder, runs: map[string]*fakeRun{}, streams: map[chan struct{}]bool{}, loseOne: map[string]bool{}, gotProto: map[string]bool{}}
+	s := &fakeServer{t: t, folder: folder, runs: map[string]*fakeRun{}, streams: map[chan struct{}]bool{}, loseOne: map[string]bool{}, proxied: map[string]int{}, gotProto: map[string]bool{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(func() { s.CloseClientConnections(); s.Close() })
 	return s
@@ -97,6 +99,13 @@ func (s *fakeServer) run(id string) fakeRun {
 	return r
 }
 
+// deny refuses a request as Taskonimo does, with a code.
+func deny(w http.ResponseWriter, status int, code string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(proto.ErrorAnswer{Error: code})
+}
+
 func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.gotProto[r.Header.Get(proto.Header)] = true
@@ -104,9 +113,16 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		panic(http.ErrAbortHandler)
 	}
+	if s.proxy != 0 {
+		s.proxied[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]++
+		status := s.proxy
+		s.mu.Unlock()
+		http.Error(w, "404 page not found", status)
+		return
+	}
 	if s.revoked || r.Header.Get("Authorization") != "Bearer token" {
 		s.mu.Unlock()
-		w.WriteHeader(http.StatusUnauthorized)
+		deny(w, http.StatusUnauthorized, "unauthenticated")
 		return
 	}
 	if r.URL.Path == "/agent/v1/stream" {
@@ -172,7 +188,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 	case "runs":
 		run := s.runs[part[1]]
 		if run == nil {
-			w.WriteHeader(http.StatusNotFound)
+			deny(w, http.StatusNotFound, "not_found")
 			return
 		}
 		if part[2] == "progress" {
@@ -196,7 +212,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		var in proto.FinishRequest
 		_ = json.Unmarshal(body, &in)
 		if s.refuse != "" && in.Message == s.refuse {
-			w.WriteHeader(http.StatusUnprocessableEntity)
+			deny(w, http.StatusUnprocessableEntity, "invalid_request")
 			return
 		}
 		for _, e := range run.ends {
@@ -206,7 +222,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if s.working != run.id || in.Turn != run.turn {
-			w.WriteHeader(http.StatusConflict)
+			deny(w, http.StatusConflict, "stale")
 			return
 		}
 		run.ends, run.state, s.working = append(run.ends, in), in.Status, ""
@@ -403,6 +419,42 @@ func TestResultWithoutConnection(t *testing.T) {
 	until(t, "an empty outbox", func() bool { return len(h.outboxes()) == 0 })
 	if r := s.run(runA); len(r.ends) != 1 || len(r.order) != 1 || strings.Count(text(h, "prompts"), "---") != 1 {
 		t.Errorf("%+v, prompts %q", r, text(h, "prompts"))
+	}
+}
+
+// TestAnswerOfProxy: while the server is replaced, a proxy may answer in its place, with any status.
+// Nothing is dropped, neither steps nor the result, and the agent does not do the turn again.
+func TestAnswerOfProxy(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusUpgradeRequired, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			h, repo := newHome(t), newRepo(t)
+			s := newFakeServer(t, repo)
+			next(t, h, `until [ -e "$DIR/go" ]; do sleep 0.05; done
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"SECRET","description":"Build"}}]}}'
+until [ -e "$DIR/end" ]; do sleep 0.05; done; `+result(answerDone))
+			startHelper(t, h, s)
+			s.give(runA, "WEB-1")
+			until(t, "the first step", func() bool { return len(s.run(runA).order) == 1 })
+			proxied := func(kind string) func() bool {
+				return func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.proxied[kind] > 1 }
+			}
+			s.set(func() { s.proxy = status })
+			s.CloseClientConnections()
+			if err := os.WriteFile(h.path("go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			until(t, "steps are tried again", proxied("progress"))
+			if err := os.WriteFile(h.path("end"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			until(t, "the result is on the disk", func() bool { return strings.Contains(text(h, "outbox/"+runA+".json"), "Fixed") })
+			time.Sleep(100 * time.Millisecond)
+			s.set(func() { s.proxy = 0 })
+			until(t, "the result", func() bool { return s.run(runA).state == "ready" })
+			if r := s.run(runA); len(r.ends) != 1 || strings.Join(r.order, ",") != "ran Run the tests,ran Build" || strings.Count(text(h, "prompts"), "---") != 1 {
+				t.Errorf("ends %d, steps %q, prompts %q", len(r.ends), r.order, text(h, "prompts"))
+			}
+		})
 	}
 }
 
