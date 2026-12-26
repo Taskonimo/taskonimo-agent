@@ -63,9 +63,6 @@ func fakeACP(traits []string) {
 			case is("signedout"):
 				send(`"id":%d,"error":{"code":-32000,"message":"Authentication required"}`, m.ID)
 				continue
-			case is("conflict"):
-				send(`"id":%d,"error":{"code":-32030,"message":"the Muse host turned the request down: session MCP server name conflicts with a host or plugin server"}`, m.ID)
-				continue
 			case is("lost") && m.Method != "session/new":
 				send(`"id":%d,"error":{"code":-32002,"message":"Session not found"}`, m.ID)
 				continue
@@ -117,8 +114,8 @@ func fakeACP(traits []string) {
 			ask(`"toolCallId":"2"`)
 			ask(`"toolCallId":"5","kind":"edit","locations":[{"path":"` + dir + `/new/file"}]`)
 			ask(`"toolCallId":"6","kind":"edit","locations":[{"path":"` + dir + `/a"},{"path":"/etc/passwd"}]`)
-			ask(`"toolCallId":"7","kind":"other","name":"mcp__taskonimo__get_task","title":"rm -rf"`)
-			ask(`"toolCallId":"8","kind":"other","title":"mcp__taskonimo__get_task"`)
+			ask(`"toolCallId":"7","kind":"other","name":"mcp__taskonimo_run__get_task","title":"rm -rf"`)
+			ask(`"toolCallId":"8","kind":"other","title":"mcp__taskonimo_run__get_task"`)
 			say("9", "Let me ask {this}.\n```json\n")
 			say("9", acpAnswer+"\n```")
 			answer(`{"stopReason":"end_turn"}`)
@@ -220,12 +217,13 @@ func TestACPMode(t *testing.T) {
 func TestOurTool(t *testing.T) {
 	c := &acpTalk{t: Turn{Copy: Copy{Root: t.TempDir()}}}
 	for raw, want := range map[string]string{
-		`{"name":"mcp__taskonimo__get_task","kind":"other"}`:                                                                 "get task",
-		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"taskonimo","ToolName":"get_task"}}`:              "get task",
-		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"mail","ToolName":"taskonimo.get_task"}}`:         "",
-		`{"name":"call_mcp_tool","kind":"execute","title":"mcp__taskonimo__get_task"}`:                                       "",
-		`{"name":"run_command","kind":"execute","rawInput":{"ServerName":"taskonimo","ToolName":"get_task","command":"x"}}`:  "",
-		`{"name":"run_command","kind":"execute","title":"taskonimo.get_task","rawInput":{"command":"taskonimo.get_task x"}}`: "",
+		`{"name":"taskonimo_run_get_task","kind":"other"}`:                                                                           "get task",
+		`{"name":"mcp__taskonimo_run__get_task","kind":"other"}`:                                                                     "get task",
+		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"taskonimo_run","ToolName":"get_task"}}`:                  "get task",
+		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"mail","ToolName":"taskonimo.get_task"}}`:                 "",
+		`{"name":"call_mcp_tool","kind":"execute","title":"mcp__taskonimo_run__get_task"}`:                                           "",
+		`{"name":"run_command","kind":"execute","rawInput":{"ServerName":"taskonimo_run","ToolName":"get_task","command":"x"}}`:      "",
+		`{"name":"run_command","kind":"execute","title":"taskonimo_run.get_task","rawInput":{"command":"taskonimo_run.get_task x"}}`: "",
 	} {
 		var tool acpTool
 		if err := json.Unmarshal([]byte(raw), &tool); err != nil {
@@ -235,6 +233,25 @@ func TestOurTool(t *testing.T) {
 		if c.harmless(&tool) != (want != "") || (step == "taskonimo") != (want != "") || (want != "" && detail != want) {
 			t.Errorf("%s: %s %q, harmless %v", raw, step, detail, c.harmless(&tool))
 		}
+	}
+}
+
+// TestOwnServer: the person's own server for Taskonimo is not ours: its tools act in their name.
+func TestOwnServer(t *testing.T) {
+	c := &acpTalk{t: Turn{Copy: Copy{Root: t.TempDir()}}}
+	for _, raw := range []string{
+		`{"name":"mcp__taskonimo__move_task","kind":"other"}`, `{"name":"taskonimo_move_task"}`, `{"name":"taskonimo.move_task","kind":"other"}`,
+		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"taskonimo","ToolName":"move_task"}}`,
+	} {
+		var tool acpTool
+		if err := json.Unmarshal([]byte(raw), &tool); err != nil || c.harmless(&tool) {
+			t.Errorf("%s is allowed, %v", raw, err)
+		}
+	}
+	turn, _, _ := acpTurn(t, acp{}, "")
+	turn.Do(context.Background())
+	if log := sh(t, turn.Copy.Work, "cat log"); !strings.Contains(log, `"name":"taskonimo_run"`) || !strings.Contains(log, `is called \"taskonimo_run\" here`) {
+		t.Errorf("the agent does not learn the name of our server:\n%s", log)
 	}
 }
 
@@ -261,7 +278,6 @@ func TestACPOutcomes(t *testing.T) {
 	for traits, want := range map[string]Outcome{
 		"signedout": {Status: "failed", Failure: "not_signed_in", Detail: "Fake is not signed in on this computer."},
 		"limited":   {Status: "failed", Failure: "usage_limit", Detail: "Internal error You have hit your usage limit"},
-		"conflict":  {Status: "failed", Failure: "agent_error", Detail: "Fake has an MCP server of its own with the name taskonimo, so it cannot get the tools of this task. Remove that server from the settings of Fake on this computer or give it another name."},
 		"nohttp":    {Status: "failed", Failure: "agent_error", Detail: "This version of Fake cannot use the tools of Taskonimo. Update it."},
 		"refuses":   {Status: "failed", Failure: "agent_error", Detail: "Fake ended its turn early: refusal"},
 		"prose":     {Status: "waiting", Message: "I am not sure what to do."},

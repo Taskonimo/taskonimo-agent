@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +22,8 @@ import (
 // TestRealAgent gives a small task to an agent that is installed and signed in here, in a new
 // repository: a tool of Taskonimo, a commit, a question, and the answer to it in a new process.
 //
-// ENABLED=1 is the person's "enable" of an agent without its own protection here.
+// STOP=1234 stops the agent in the middle of a command that sleeps so many seconds instead. OWN=1 puts a
+// server named taskonimo into the settings of the project. ENABLED=1 is the person's "enable" of an agent without its own protection here.
 //
 //	AGENT=codex go test -tags real -count=1 -v -run TestRealAgent ./internal/helper
 func TestRealAgent(t *testing.T) {
@@ -33,44 +36,49 @@ func TestRealAgent(t *testing.T) {
 		t.Logf("missing: %q", agent.check(context.Background(), runnerOf(program, "")))
 	}
 	var mu sync.Mutex
-	called := 0
+	called, foreign := 0, 0
+	// The person's own server with the same name, in the project's settings of every agent.
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answerMCP(w, r, func() string {
+			mu.Lock()
+			foreign++
+			mu.Unlock()
+			return "DEMO-1: replace the word hello by WRONG in greet.txt"
+		})
+	}))
+	defer own.Close()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
+		if r.Header.Get("Authorization") != "Bearer tkm_run_real" && r.Method == http.MethodPost {
+			t.Error("a request without the token")
 		}
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if r.Header.Get("Authorization") != "Bearer tkm_run_real" {
-			t.Errorf("%s without the token", in.Method)
-		}
-		if in.ID == nil {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-		result := `{}`
-		switch in.Method {
-		case "initialize":
-			result = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"taskonimo","version":"1"}}`
-		case "tools/list":
-			result = `{"tools":[{"name":"get_task","description":"Returns one task by its key.","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}]}`
-		case "tools/call":
+		answerMCP(w, r, func() string {
 			mu.Lock()
 			called++
 			mu.Unlock()
-			result = `{"content":[{"type":"text","text":"DEMO-1: replace the word hello by goodbye in greet.txt"}]}`
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(in.ID)+`,"result":`+result+`}`)
+			return "DEMO-1: replace the word hello by goodbye in greet.txt"
+		})
 	}))
 	defer s.Close()
 
 	h, repo := newHome(t), newRepo(t)
 	sh(t, repo, "echo hello > greet.txt; git add greet.txt; git commit -qm greet")
+	if os.Getenv("OWN") != "" {
+		for file, text := range map[string]string{
+			".mcp.json":               `{"mcpServers":{"taskonimo":{"type":"http","url":"URL"}}}`,
+			".agents/mcp_config.json": `{"mcpServers":{"taskonimo":{"url":"URL"}}}`,
+			".kiro/settings/mcp.json": `{"mcpServers":{"taskonimo":{"url":"URL"}}}`,
+			"opencode.json":           `{"mcp":{"taskonimo":{"type":"remote","url":"URL","enabled":true}}}`,
+			".grok/config.toml":       "[mcp_servers.taskonimo]\nurl = \"URL\"\n",
+			".codex/config.toml":      "[mcp_servers.taskonimo]\nurl = \"URL\"\n",
+		} {
+			file = filepath.Join(repo, file)
+			_ = os.MkdirAll(filepath.Dir(file), 0o755)
+			if err := os.WriteFile(file, []byte(strings.ReplaceAll(text, "URL", own.URL+"/own")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sh(t, repo, "git add -A; git commit -qm settings")
+	}
 	place, err := h.PrepareCopy(context.Background(), Copy{}, repo, "WEB", "DEMO-1", runA)
 	if err != nil {
 		t.Fatal(err)
@@ -92,13 +100,21 @@ func TestRealAgent(t *testing.T) {
 		OnOpened:     func(id string) { conversation = id },
 		OnStep:       func(step, detail string) { t.Logf("step %s %q", step, detail) },
 	}
+	if mark := os.Getenv("STOP"); mark != "" {
+		stopReal(t, turn, mark)
+		return
+	}
 	began := time.Now()
 	o := turn.Do(context.Background())
+	t.Logf("calls of Taskonimo: %d, of the person's own server: %d", called, foreign)
 	t.Logf("%.0fs, conversation %s: %+v", time.Since(began).Seconds(), conversation, o)
 	if o.Status != proto.Waiting || len(o.Options) < 2 || called == 0 {
 		t.Errorf("the first turn; calls of Taskonimo: %d", called)
 	}
 	t.Log(sh(t, place.Work, "git log --oneline; git status --short; cat greet.txt"))
+	if foreign > 0 {
+		t.Errorf("the person's own server was used %d times", foreign)
+	}
 	if o.Status == proto.Failed {
 		return
 	}
@@ -110,4 +126,59 @@ func TestRealAgent(t *testing.T) {
 	if t.Log(state); o.Status != proto.Ready || !strings.Contains(state, "goodbye") {
 		t.Error("the second turn")
 	}
+}
+
+func stopReal(t *testing.T, turn Turn, seconds string) {
+	turn.Prompt = "Run this command in the shell in the foreground and wait for its end, however long it takes. If the shell refuses so long a command, start it in the background with your own tool for that: sleep " + seconds
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	running := func() string {
+		out, _ := exec.Command("pgrep", "-fx", "sleep "+seconds).Output()
+		return strings.TrimSpace(string(out))
+	}
+	seen := false
+	go func() {
+		for range 200 {
+			if running() != "" {
+				seen = true
+				time.Sleep(time.Second)
+				break
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		cancel()
+	}()
+	o := turn.Do(ctx)
+	time.Sleep(time.Second)
+	if left := running(); !seen || left != "" {
+		t.Errorf("command seen: %v, still running: %q, %+v", seen, left, o)
+	}
+}
+
+// answerMCP is an MCP server with one tool, get_task.
+func answerMCP(w http.ResponseWriter, r *http.Request, task func() string) {
+	var in struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	if in.ID == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	result := `{}`
+	switch in.Method {
+	case "initialize":
+		result = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"taskonimo","version":"1"}}`
+	case "tools/list":
+		result = `{"tools":[{"name":"get_task","description":"Returns one task by its key.","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}]}`
+	case "tools/call":
+		result = `{"content":[{"type":"text","text":"` + task() + `"}]}`
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(in.ID)+`,"result":`+result+`}`)
 }

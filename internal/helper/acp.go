@@ -122,7 +122,7 @@ func (c *acpTalk) turn() {
 	}
 
 	place := map[string]any{"cwd": c.t.Copy.Work, "mcpServers": []any{map[string]any{
-		"type": "http", "name": "taskonimo", "url": c.t.MCP.URL,
+		"type": "http", "name": ourServer, "url": c.t.MCP.URL,
 		"headers": []any{map[string]string{"name": "Authorization", "value": "Bearer " + c.t.MCP.Token}},
 	}}}
 	method := "session/new"
@@ -149,11 +149,6 @@ func (c *acpTalk) turn() {
 		Options []acpOption `json:"configOptions"`
 	}
 	if !c.call(method, place, &session) {
-		if strings.Contains(c.s.said, "MCP server name conflicts") { // Muse Code
-			c.fail("%[1]s has an MCP server of its own with the name taskonimo, so it cannot get the tools of this task. "+
-				"Remove that server from the settings of %[1]s on this computer or give it another name.", c.t.Agent.Name)
-			return
-		}
 		c.s.lost = c.t.Conversation != "" && !c.s.signedOut && acpLost.MatchString(c.s.said)
 		return
 	}
@@ -359,12 +354,20 @@ func (c *acpTalk) tell(tool *acpTool) {
 	}
 }
 
+// ourServer is the name of our MCP server in an ACP agent. The person may have one of their own called
+// "taskonimo", which acts in their name: Grok then leaves ours out without a word, Muse Code refuses it,
+// and OpenCode opens both.
+const ourServer = "taskonimo_run"
+
+const ourServerRule = "\n\nThe \"taskonimo\" MCP server these rules speak of is called \"" + ourServer + "\" here. " +
+	"If there is another MCP server for Taskonimo, never use it: it acts in the name of the person."
+
 var (
-	// ourTool finds a tool of Taskonimo in the ways the agents write it: mcp__taskonimo__get_task,
+	// ourTool finds a tool of Taskonimo in the ways the agents write it: mcp__taskonimo_run__get_task,
 	// taskonimo.get_task, taskonimo: get_task.
-	ourTool = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])taskonimo[_./: -]+([a-z]+(?:_[a-z]+)*)`)
-	// ourToolName is such a name and nothing else.
-	ourToolName = regexp.MustCompile(`^(?:mcp__)?taskonimo[_./:-]+[a-z_]+$`)
+	ourTool = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])taskonimo(?:_run)?[_./: -]+([a-z]+(?:_[a-z]+)*)`)
+	// ourToolName is the name of a tool of our server and nothing else.
+	ourToolName = regexp.MustCompile(`^(?:mcp__)?` + ourServer + `[_./:-]+[a-z_]+$`)
 )
 
 // ours is the tool of Taskonimo that is called, by what the program says and not the model: its name, or
@@ -374,7 +377,7 @@ func (tool *acpTool) ours() (name string, ok bool) {
 		return ourTool.FindStringSubmatch(tool.Name)[1], true
 	}
 	var in struct{ ServerName, ToolName string }
-	if tool.Name != "call_mcp_tool" || json.Unmarshal(tool.Input, &in) != nil || in.ServerName != "taskonimo" {
+	if tool.Name != "call_mcp_tool" || json.Unmarshal(tool.Input, &in) != nil || in.ServerName != ourServer {
 		return "", false
 	}
 	return in.ToolName, in.ToolName != ""

@@ -122,7 +122,7 @@ const runMark = "TASKONIMO_RUN"
 
 // whole is the prompt of an agent that has no separate place for the rules.
 func (t Turn) whole() string {
-	return t.Instructions + "\n\n" + answerRules + "\n\n# This turn\n\n" + t.Prompt
+	return t.Instructions + ourServerRule + "\n\n" + answerRules + "\n\n# This turn\n\n" + t.Prompt
 }
 
 func (t Turn) opened(conversation string) {
