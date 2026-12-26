@@ -11,7 +11,7 @@ CLAUDE = r'''#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys, time
 args = sys.argv[1:]
 if args == ["--help"]:
-    print("--json-schema --permission-prompts --strict-mcp-config --session-id"); sys.exit()
+    print("--json-schema --permission-prompts --strict-mcp-config --session-id\n --effort <level>  Level (low, high)"); sys.exit()
 if args[:2] == ["auth", "status"]:
     print('{"loggedIn": true}'); sys.exit()
 value = lambda name: args[args.index(name) + 1]
@@ -21,11 +21,17 @@ if resume and not talk.exists():
     print("No conversation found", file=sys.stderr); sys.exit(1)
 prompt = sys.stdin.read()
 with talk.open("a") as f:
-    f.write(json.dumps({"prompt": prompt, "resume": resume, "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
+    f.write(json.dumps({"prompt": prompt, "resume": resume, "cwd": os.getcwd(), "pid": os.getpid(), "args": args, "place": os.environ.get("TASKONIMO_PLACE")}) + "\n")
 def say(**line): print(json.dumps(line), flush=True)
 def tool(name, **given): say(type="assistant", message={"content": [{"type": "tool_use", "name": name, "input": given}]})
 def end(**answer): say(type="result", subtype="success", is_error=False, result="", structured_output=answer); sys.exit()
 say(type="system", subtype="init")
+if "--model" in args and value("--model") == "no-such":
+    say(type="result", subtype="success", is_error=True, result="There's an issue with the selected model (no-such). It may not exist or you may not have access to it."); sys.exit(1)
+if "WAIT" in prompt:  # until the test lets it go
+    while not (pathlib.Path(__file__).parent / ("go-" + value("--session-id"))).exists():
+        time.sleep(0.05)
+    end(status="done", message="Waited.")
 if "SLOW" in prompt or "interrupted" in prompt:
     tool("Bash", command="make", description="Running a long build")
     if "interrupted" in prompt:
@@ -49,6 +55,8 @@ if args == ["exec", "--help"]:
     print("--approve-for-me --output-schema --json"); sys.exit()
 if args == ["login", "status"]:
     sys.exit()
+if args == ["debug", "models"]:
+    print('{"models": [{"slug": "gpt-e2e", "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]}]}'); sys.exit()
 if args[:2] == ["mcp", "list"]:
     print("[]"); sys.exit()
 prompt, resume = sys.stdin.read(), "resume" in args
@@ -150,10 +158,10 @@ def start():
     return subprocess.Popen([AGENT, "run"], env=ENV, start_new_session=True)
 
 
-def give(title, agent="claude"):  # said each time: Taskonimo remembers the last one
+def give(title, agent="claude", role=None):  # said each time: Taskonimo remembers the last one
     task = me("POST", f"/api/organizations/{org}/projects/{project}/tasks", {"title": title})
     path = f"/api/organizations/{org}/tasks/{task['id']}/agent"
-    run = me("POST", path + "/runs", {"computerId": None, "agent": agent})["id"]
+    run = me("POST", path + "/runs", {"computerId": None, "roleId": role} if role else {"computerId": None, "agent": agent})["id"]
     return run, lambda: me("GET", path)["runs"][0]
 
 
@@ -164,6 +172,10 @@ def talk(run):
 
 def messages(run):
     return me("GET", f"/api/organizations/{org}/agent-runs/{run}/messages")["items"]
+
+
+def computers():
+    return me("GET", "/api/me/computers")["items"]
 
 
 def act(run, what, body=None):
@@ -199,6 +211,57 @@ try:
     check("the terminal opens that conversation", command.endswith("codex resume codex-talk-1"), True)
     act(run, "close")
 
+    mine = next(c for c in computers() if any(l["projectId"] == project for l in c["links"]))
+    link = next(l["id"] for l in mine["links"] if l["projectId"] == project)
+    places = lambda role, n: me("PUT", f"/api/me/computers/{mine['id']}/links/{link}/places", {"roleId": role, "places": n})
+    go = lambda run: (BIN / f"go-{run}").touch()
+    places(None, 2)
+    (a, now_a), (b, now_b), (c, now_c) = [give(f"WAIT {n}") for n in "abc"]
+    until("two agents work at once", lambda: len(talk(a)) + len(talk(b)), 2)
+    check("each with a number of its own", sorted(t["place"] for t in talk(a) + talk(b)), ["1", "2"])
+    check("and a copy of its own", talk(a)[0]["cwd"] != talk(b)[0]["cwd"])
+    check("the third waits", (now_c()["state"], talk(c)), ("queued", []))
+    status = subprocess.run([AGENT, "status"], env=ENV, capture_output=True, text=True).stdout
+    check("status names both", re.search(r"Working now: SHP-\d+, SHP-\d+\n", status) is not None)
+    act(a, "stop")
+    until("a stopped one makes room", lambda: len(talk(c)), 1)
+    check("the other goes on", now_b()["state"], "working")
+
+    new_role = lambda name, agent, model, effort, n: me("POST", "/api/me/agent-roles", {"name": name, "instructions": f"You are the {name}.", "agent": agent,
+        "model": model, "effort": effort, "places": [{"linkId": link, "places": n}]})["id"]
+    developer, reviewer = new_role("Developer", "claude", "opus", "high", 1), new_role("Reviewer", "codex", "gpt-e2e", None, 1)
+    (d, now_d), (e, now_e) = [give(f"WAIT as {n}", role=developer) for n in "de"]
+    r, now_r = give("Review", role=reviewer)
+    until("a role with a free place passes one that waits", lambda: now_r()["state"], "waiting")
+    until("the first Developer works", lambda: len(talk(d)), 1)
+    check("the second one waits", (now_e()["state"], talk(e)), ("queued", []))
+    args = talk(d)[0]["args"]
+    check("the role's model and level reach the agent", (args[args.index("--model") + 1], args[args.index("--effort") + 1]), ("opus", "high"))
+    check("with its instructions", "You are the Developer." in args[args.index("--append-system-prompt") + 1])
+    for run in (b, c, d, e):
+        go(run)
+    for now in (now_b, now_c, now_d, now_e):
+        until("all of them end", lambda: now()["state"], "ready")
+
+    for model, effort, why in (("no-such", None, "model_unavailable"), (None, "huge", "effort_unavailable")):
+        run, now = give("Impossible", role=new_role(why, "claude", model, effort, 1))
+        until(why, lambda: now()["state"], "failed")
+        check("it is named", (now()["private"]["failure"], now()["private"]["failureDetail"]), (why, model or effort))
+    models = me("GET", "/api/me/agent-roles")["models"]
+    check("the page knows the models", [(m["agent"], m["id"], m["efforts"]) for m in models], [("codex", "gpt-e2e", ["high"])])
+
+    in_repo = lambda *args: subprocess.run([AGENT, *args], cwd=REPO, env=ENV, check=True, capture_output=True, text=True).stdout
+    agents = lambda: next(l for c in computers() for l in c["links"] if l["id"] == link)["agents"]
+    in_repo("disable", "codex", "--project")
+    helper.terminate()  # it would notice within two minutes
+    helper.wait(timeout=15)
+    helper = start()
+    until("an agent is switched off for this project", agents, ["claude"])
+    check("status says so", "only here: Codex off" in in_repo("status"))
+    check("and changes nothing", agents(), ["claude"])
+    in_repo("enable", "codex", "--project")
+    places(None, 1)
+
     run, now = give("SLOW build")
     until("a long turn works", lambda: len(talk(run)), 1)
     until("its step is seen", lambda: len(messages(run)), 1)
@@ -223,10 +286,7 @@ try:
     run, now = give("SLOW until disconnected")
     until("a turn works before the disconnection", lambda: len(talk(run)), 1)
     pid = talk(run)[0]["pid"]
-    computers = me("GET", "/api/me/computers")
-    computers = computers if isinstance(computers, list) else next(v for v in computers.values() if isinstance(v, list))
-    mine = next(c["id"] for c in computers if any(l["projectId"] == project for l in c["links"]))
-    me("DELETE", f"/api/me/computers/{mine}")
+    me("DELETE", f"/api/me/computers/{mine['id']}")
     until("a disconnected helper ends its agent", group, False, 10)
     check("and itself", helper.wait(timeout=10), 0)
     check("the run says why", (now()["state"], now()["private"]["failure"]), ("stopped", "computer_disconnected"))
