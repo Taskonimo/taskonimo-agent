@@ -15,10 +15,14 @@ import (
 	"github.com/Taskonimo/taskonimo-agent/internal/proto"
 )
 
-// TestMain lets the test program stand in for an agent that speaks ACP.
+// TestMain lets the test program stand in for an agent that speaks ACP, and for the commands of an agent.
 func TestMain(m *testing.M) {
 	if os.Getenv("FAKE_ACP") != "" {
 		fakeACP(strings.Fields(os.Getenv("FAKE_ACP")))
+		return
+	}
+	if kind := os.Getenv("FAKE_COMMAND"); kind != "" {
+		fakeCommand(kind)
 		return
 	}
 	os.Exit(m.Run())

@@ -220,10 +220,10 @@ func TestEndLeftover(t *testing.T) {
 	}
 	ours, marked, foreign := start(runA, ""), start("x", runA), start(runB, runB)
 	time.Sleep(100 * time.Millisecond)
-	EndLeftover(ours, runA, t.TempDir())
-	EndLeftover(marked, runA, t.TempDir())
-	EndLeftover(foreign, runA, t.TempDir())
-	EndLeftover(0, runA, t.TempDir())
+	_ = EndLeftover(ours, runA, t.TempDir(), time.Second)
+	_ = EndLeftover(marked, runA, t.TempDir(), time.Second)
+	_ = EndLeftover(foreign, runA, t.TempDir(), time.Second)
+	_ = EndLeftover(0, runA, t.TempDir(), time.Second)
 	time.Sleep(100 * time.Millisecond)
 	if syscall.Kill(ours, 0) == nil || syscall.Kill(marked, 0) == nil {
 		t.Error("the leftover is still there")

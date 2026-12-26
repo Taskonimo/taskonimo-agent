@@ -201,10 +201,12 @@ wait:
 			break wait
 		}
 	}
-	stopped := silent || ctx.Err() != nil // the agent did not come to an end by itself
+	stopped := silent || !over && ctx.Err() != nil // the agent did not end its turn itself
 	var known map[int]int
 	if stopped && !gone {
-		known = strays(processes(t.Run), pid, nil, t.Copy.Root) // before they lose their parent
+		if all, err := processes(t.Run); err == nil { // else endStrays tells
+			known = strays(all, pid, nil, t.Copy.Root) // before they lose their parent
+		}
 	}
 	if !gone {
 		if over && talk != nil {
@@ -220,8 +222,9 @@ wait:
 		}
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL) // whatever the agent left running
+	var left error
 	if stopped {
-		endStrays(t.Run, t.Copy.Root, known, t.Grace)
+		left = endStrays(t.Run, t.Copy.Root, known, t.Grace)
 	}
 	if !over {
 		s = <-read
@@ -232,6 +235,9 @@ wait:
 	o := s.outcome(t.Agent, err, silent, t.Silence)
 	o.Log = stderr.String()
 	o.NoConversation = t.Conversation != "" && !s.opened && (s.lost || t.Agent.lost(o.Log+" "+s.said))
+	if left != nil {
+		o.Log = strings.TrimSpace(o.Log + "\n" + left.Error())
+	}
 	o.Exists = t.Conversation == "" && !s.opened && (s.exists || strings.Contains(o.Log, "already in use"))
 	return o
 }
@@ -281,18 +287,19 @@ func endGroup(pid int, grace time.Duration, exited <-chan error) error {
 // EndLeftover ends an agent that outlived a helper which was killed, and the commands of its run that
 // work in root, the copy of the task. The process is taken for the agent of this run only if its command
 // line or its environment names the run.
-func EndLeftover(pid int, run, root string) {
-	const grace = 5 * time.Second
+func EndLeftover(pid int, run, root string, grace time.Duration) error {
 	var known map[int]int
 	if pid > 1 && names(pid, run) {
-		known = strays(processes(run), pid, nil, root)
+		if all, err := processes(run); err == nil {
+			known = strays(all, pid, nil, root)
+		}
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		for began := time.Now(); time.Since(began) < grace && syscall.Kill(pid, 0) == nil; {
 			time.Sleep(100 * time.Millisecond)
 		}
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
-	endStrays(run, root, known, grace)
+	return endStrays(run, root, known, grace)
 }
 
 func names(pid int, run string) bool {

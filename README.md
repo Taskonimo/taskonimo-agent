@@ -91,10 +91,13 @@ Taskonimo.
 
 ## Stopping
 
-"Stop" in the task ends the agent and the commands it started, also those it detached from itself (`nohup`), as long as
-they work in the copy of the project. It does not end what others may use: a background service of an agent, such as
-`opencode serve --service`, or a program that went to another folder. On macOS a detached program that belongs to the
-system may stay, because macOS does not tell which task it came from.
+"Stop" in the task ends the agent, the commands it is running, and those it left in the background (`nohup`, `&`) that
+work in the copy of the project.
+
+What others may use by then stays: a program that made itself a service (`setsid`, a tmux server the agent started, with
+everything in it), a background service of an agent, such as `opencode serve --service`, and a background command that
+went to another folder. On macOS a background command that is a program of the system, also a shell script, may stay too:
+macOS does not tell which task it came from.
 
 ## Development
 

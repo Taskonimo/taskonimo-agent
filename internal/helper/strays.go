@@ -1,6 +1,8 @@
 package helper
 
 import (
+	"context"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -20,21 +22,25 @@ import (
 // process is one line of the process list.
 type process struct {
 	pid, parent, group int
-	command            string
+	leader             bool // of a session: detached with setsid, as daemons are and commands behind nohup are not
 	marked             bool // its environment names the run
+	command            string
 }
 
 // processes lists what runs on this computer. On macOS the system hides the environment of its own
 // programs (/bin/sleep), so there a mark can be missing.
-func processes(run string) map[int]process {
+func processes(run string) (map[int]process, error) {
 	args := []string{"-axww", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "command="}
 	if runtime.GOOS == "darwin" {
 		args = append([]string{"-E"}, args...) // with the environment, after the command
 	}
-	out, _ := exec.Command("ps", args...).Output()
+	out, err := listing("ps", args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing the processes: %w", err)
+	}
 	mark := runMark + "=" + run
 	all := map[int]process{}
-	for line := range strings.Lines(string(out)) {
+	for line := range strings.Lines(out) {
 		f := strings.Fields(line)
 		if len(f) < 5 || strings.HasPrefix(f[3], "Z") {
 			continue
@@ -43,6 +49,10 @@ func processes(run string) map[int]process {
 		p.pid, _ = strconv.Atoi(f[0])
 		p.parent, _ = strconv.Atoi(f[1])
 		p.group, _ = strconv.Atoi(f[2])
+		if p.pid <= 1 {
+			continue
+		}
+		p.leader = strings.Contains(f[3], "s")
 		p.command = strings.Join(f[4:], " ")
 		if runtime.GOOS == "darwin" {
 			p.marked = slices.Contains(f[5:], mark)
@@ -51,20 +61,45 @@ func processes(run string) map[int]process {
 		}
 		all[p.pid] = p
 	}
-	return all
+	return all, nil
 }
 
-// isAgent: the process is one of the agents itself. Outside the group of ours it is a service that other
-// sessions of the person may use, like "opencode serve --service".
+// listing runs a small program of the system, which must not hold up the helper.
+func listing(program string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// isAgent: the process is the program of an agent, or an interpreter that runs it.
 func (p process) isAgent() bool {
 	words := strings.Fields(p.command)
-	for i, w := range words[:min(2, len(words))] {
-		if i == 1 && !filepath.IsAbs(w) { // the second word is the program only behind an interpreter
-			continue
+	if len(words) == 0 {
+		return false
+	}
+	files := words[:1]
+	for _, w := range words[1:] {
+		if !strings.HasPrefix(w, "-") { // an option of the interpreter
+			if filepath.IsAbs(w) {
+				files = append(files, w)
+			}
+			break
 		}
+	}
+	if exe, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(p.pid), "exe")); err == nil {
+		files = append(files, exe)
+	}
+	for _, file := range files {
+		// OpenCode's own file is opencode.exe or .opencode, Claude Code's is claude/versions/2.1.0.
+		name := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(file), ".exe"), ".")
 		for _, a := range slices.Concat(Agents, notYet) {
-			if slices.Contains(a.programs, filepath.Base(w)) {
-				return true
+			for _, program := range a.programs {
+				if name == program || strings.Contains(file, "/"+program+"/versions/") {
+					return true
+				}
 			}
 		}
 	}
@@ -74,10 +109,10 @@ func (p process) isAgent() bool {
 // worksIn: the current folder of the process is in root.
 func (p process) worksIn(root string) bool {
 	id := strconv.Itoa(p.pid)
-	dir, err := os.Readlink(filepath.Join("/proc", id, "cwd"))
-	if err != nil {
-		out, _ := exec.Command("lsof", "-a", "-p", id, "-d", "cwd", "-Fn").Output()
-		for line := range strings.Lines(string(out)) {
+	dir, _ := os.Readlink(filepath.Join("/proc", id, "cwd"))
+	if runtime.GOOS == "darwin" {
+		out, _ := listing("/usr/sbin/lsof", "-a", "-p", id, "-d", "cwd", "-Fn")
+		for line := range strings.Lines(out) {
 			if name, ok := strings.CutPrefix(line, "n"); ok {
 				dir = strings.TrimSpace(name)
 			}
@@ -89,10 +124,14 @@ func (p process) worksIn(root string) bool {
 	return root != "" && (dir == root || strings.HasPrefix(dir, root+"/"))
 }
 
-// strays finds the commands of a run outside the group of its agent: what descends from the agent or
-// from a stray known before (its pid and group), and what lost its parent, but carries the mark of the
-// run and works in the copy of the task. The mark alone is not enough: a service that somebody needs
-// later, like gpg-agent, inherits it too.
+// strays finds the commands of a run outside the group of its agent, as their pids and groups:
+//   - what descends from the agent, or from a stray known before;
+//   - what lost its parent, but carries the mark of the run and works in the copy of the task.
+//
+// Spared, with everything below them, are processes that others may use by now. Such a service inherits
+// the mark and the folder too: a tmux server started by the agent may hold the person's own sessions. It
+// is known by having lost its parent and leading a session, or by being an agent's program that was
+// detached, like "opencode serve --service". When in doubt a process is spared.
 func strays(all map[int]process, agent int, known map[int]int, root string) map[int]int {
 	const (
 		foreign = iota + 1
@@ -116,12 +155,25 @@ func strays(all map[int]process, agent int, known map[int]int, root string) map[
 			k = stray
 		} else if agent > 1 && (pid == agent || p.group == agent) {
 			k = ours
-		} else if above := kind(p.parent); above == stray || above == spared {
-			k = above
-		} else if above == ours || p.marked {
-			k = spared
-			if !p.isAgent() && (above == ours || p.worksIn(root)) {
+		} else {
+			switch above := kind(p.parent); {
+			case above == spared:
+				k = spared
+			case above == ours:
 				k = stray
+				if p.isAgent() {
+					k = spared
+				}
+			case above == stray:
+				k = stray
+				if p.leader && p.isAgent() { // without a session of its own it is a command like any other
+					k = spared
+				}
+			case p.marked:
+				k = spared
+				if !p.leader && !p.isAgent() && p.worksIn(root) {
+					k = stray
+				}
 			}
 		}
 		kinds[pid] = k
@@ -138,25 +190,28 @@ func strays(all map[int]process, agent int, known map[int]int, root string) map[
 
 // endStrays asks the strays of a run to end, and ends them when they do not. known are those found
 // while the agent was alive.
-func endStrays(run, root string, known map[int]int, grace time.Duration) {
+func endStrays(run, root string, known map[int]int, grace time.Duration) error {
 	asked := map[int]int{}
 	for began := time.Now(); ; time.Sleep(100 * time.Millisecond) {
-		left := strays(processes(run), 0, known, root)
-		if len(left) == 0 {
-			return
+		all, err := processes(run)
+		if err != nil {
+			return err
 		}
-		late := time.Since(began) >= grace
+		left := strays(all, 0, known, root)
+		waited := time.Since(began)
+		if len(left) == 0 {
+			return nil
+		} else if waited > grace+time.Second {
+			return fmt.Errorf("%d commands of the agent could not be ended", len(left))
+		}
 		for pid, group := range left {
-			if late {
+			if waited >= grace {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 			} else if asked[pid] != group {
 				_ = syscall.Kill(pid, syscall.SIGTERM)
 			}
 		}
-		if late {
-			return
-		}
 		maps.Copy(asked, left)
-		known = asked // a child of one that ended by now is still a stray
+		known = asked // those seen once stay strays when their parent has ended
 	}
 }
