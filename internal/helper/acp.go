@@ -19,6 +19,8 @@ type acp struct {
 	args, env []string
 	// mode is the mode of a session in which the agent itself judges what is safe, where it has one.
 	mode string
+	// must: without that mode the agent can do nothing here, unless it is allowed everything.
+	must bool
 	// allow answers yes to everything the agent asks for; only for an agent with a Risk.
 	allow bool
 }
@@ -163,15 +165,26 @@ func (c *acpTalk) turn() {
 		return
 	}
 	if c.mode != "" {
-		known := false
+		known := session.Modes.Now == c.mode
 		for _, m := range session.Modes.All {
 			known = known || m.ID == c.mode
 		}
-		if known && session.Modes.Now != c.mode && !c.call("session/set_mode", map[string]any{"sessionId": id, "modeId": c.mode}, nil) {
-			return
-		}
-		if option, ok := modeOption(session.Options, c.mode); !known && ok &&
-			!c.call("session/set_config_option", map[string]any{"sessionId": id, "configId": option, "value": c.mode}, nil) {
+		option, now, offered := modeOption(session.Options, c.mode)
+		switch {
+		case session.Modes.Now == c.mode || (!known && now):
+		case known:
+			if !c.call("session/set_mode", map[string]any{"sessionId": id, "modeId": c.mode}, nil) {
+				return
+			}
+		case offered:
+			if !c.call("session/set_config_option", map[string]any{"sessionId": id, "configId": option, "value": c.mode}, nil) {
+				return
+			}
+		case c.must && c.t.Config.consented(c.t.Agent):
+			c.allow = true
+		case c.must:
+			c.fail("%[1]s has no Auto mode on this computer: it needs the sandbox of %[1]s and an account with that mode. "+
+				"To let it run every command without asking, run there: taskonimo-agent enable %[2]s", c.t.Agent.Name, c.t.Agent.Code)
 			return
 		}
 	}
@@ -198,24 +211,24 @@ type acpOption struct {
 	Options  json.RawMessage `json:"options"`
 }
 
-// modeOption is the option of a session that has the mode among its values and is not in it yet.
-func modeOption(all []acpOption, mode string) (id string, ok bool) {
+// modeOption is the option of a session that has the mode among its values; now: it is in it already.
+func modeOption(all []acpOption, mode string) (id string, now, ok bool) {
 	for _, o := range all {
-		var now string
+		var current string
 		var values []struct {
 			Value string `json:"value"`
 		}
-		_ = json.Unmarshal(o.Now, &now)
-		if o.Category != "mode" || now == mode || json.Unmarshal(o.Options, &values) != nil {
+		_ = json.Unmarshal(o.Now, &current)
+		if o.Category != "mode" || json.Unmarshal(o.Options, &values) != nil {
 			continue
 		}
 		for _, v := range values {
 			if v.Value == mode {
-				return o.ID, true
+				return o.ID, current == mode, true
 			}
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 func (c *acpTalk) send(v map[string]any) {
@@ -349,6 +362,19 @@ var (
 	ourToolName = regexp.MustCompile(`^(?:mcp__)?taskonimo[_./:-]+[a-z_]+$`)
 )
 
+// ours is the tool of Taskonimo that is called, by what the program says and not the model: its name, or
+// for Antigravity, which has one tool for all servers, what that tool is given.
+func (tool *acpTool) ours() (name string, ok bool) {
+	if ourToolName.MatchString(tool.Name) {
+		return ourTool.FindStringSubmatch(tool.Name)[1], true
+	}
+	var in struct{ ServerName, ToolName string }
+	if tool.Name != "call_mcp_tool" || json.Unmarshal(tool.Input, &in) != nil || in.ServerName != "taskonimo" {
+		return "", false
+	}
+	return in.ToolName, in.ToolName != ""
+}
+
 // describe makes a step of a tool call. The title is not used: for a command it is the command.
 func (c *acpTalk) describe(tool *acpTool) (step, detail string, ok bool) {
 	var in toolInput
@@ -359,6 +385,9 @@ func (c *acpTalk) describe(tool *acpTool) (step, detail string, ok bool) {
 	}
 	if path == "" {
 		path = in.file()
+	}
+	if name, ok := tool.ours(); ok {
+		return "taskonimo", short(strings.ReplaceAll(name, "_", " ")), true
 	}
 	switch tool.Kind {
 	case "read":
@@ -408,6 +437,9 @@ func (c *acpTalk) permission(raw json.RawMessage) map[string]any {
 }
 
 func (c *acpTalk) harmless(tool *acpTool) bool {
+	if _, ok := tool.ours(); ok {
+		return true
+	}
 	switch tool.Kind {
 	case "read", "search", "edit", "delete", "move":
 		ok := len(tool.Locations) > 0
@@ -417,9 +449,6 @@ func (c *acpTalk) harmless(tool *acpTool) bool {
 		return ok
 	case "think":
 		return true
-	case "", "other":
-		// The name comes from the program; the title may be the model's words.
-		return ourToolName.MatchString(tool.Name)
 	}
 	return false
 }

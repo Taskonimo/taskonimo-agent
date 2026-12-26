@@ -651,10 +651,10 @@ func TestAnotherAgent(t *testing.T) {
 	if calls := strings.Split(strings.TrimSpace(text(h, "calls")), "\n"); len(calls) != 2 || strings.Contains(calls[0], "resume") || !strings.HasSuffix(calls[1], "resume th-1 -") {
 		t.Errorf("calls %q", calls)
 	}
-	s.set(func() { s.agent = "pi" })
+	s.set(func() { s.agent = "muse" })
 	s.give(runB, "WEB-2")
 	until(t, "a refusal", func() bool { return s.run(runB).state == "failed" })
-	if e := s.run(runB).ends[0]; e.Failure != "agent_missing" || !strings.HasPrefix(e.FailureDetail, "Pi is not installed") {
+	if e := s.run(runB).ends[0]; e.Failure != "agent_missing" || !strings.HasPrefix(e.FailureDetail, "Muse Code is not installed") {
 		t.Errorf("%+v", e)
 	}
 }

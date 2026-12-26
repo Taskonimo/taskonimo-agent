@@ -30,7 +30,7 @@ const answerSchema = `{"type":"object","properties":{` +
 // answerRules ask for the same of an agent that cannot be held to a schema.
 const answerRules = `# How to end your turn
 
-This is the "final structured answer" the rules above speak of. The last message of your turn must be one JSON object and nothing else, without a code fence and without words before or after it:
+This is the "final structured answer" the rules above speak of. The last message of your turn must be one JSON object and nothing else, without a code fence and without words before or after it. It must be valid JSON: write a quotation mark inside a text as \", a new line as \n.
 
 {"status": "needs_input" | "done" | "failed", "message": string, "options": [string], "pull_request_url": string}
 
@@ -354,27 +354,59 @@ type finalAnswer struct {
 // lastAnswer finds the last JSON object that is an answer; some agents say more around it.
 func lastAnswer(messages []string) (found json.RawMessage) {
 	for i := len(messages) - 1; i >= 0 && found == nil; i-- {
-		text := messages[i]
-		for {
-			at := strings.IndexByte(text, '{')
-			if at < 0 {
-				break
-			}
-			text = text[at:]
-			d := json.NewDecoder(strings.NewReader(text))
-			var raw json.RawMessage
-			if d.Decode(&raw) != nil {
-				text = text[1:]
-				continue
-			}
-			var a finalAnswer
-			if json.Unmarshal(raw, &a) == nil && a.Status != "" && a.Message != "" {
-				found = raw
-			}
-			text = text[d.InputOffset():]
+		if found = answerIn(messages[i]); found == nil {
+			found = answerIn(escaped(messages[i]))
 		}
 	}
 	return found
+}
+
+func answerIn(text string) (found json.RawMessage) {
+	for {
+		at := strings.IndexByte(text, '{')
+		if at < 0 {
+			return found
+		}
+		text = text[at:]
+		d := json.NewDecoder(strings.NewReader(text))
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil {
+			text = text[1:]
+			continue
+		}
+		var a finalAnswer
+		if json.Unmarshal(raw, &a) == nil && a.Status != "" && a.Message != "" {
+			found = raw
+		}
+		text = text[d.InputOffset():]
+	}
+}
+
+// messageText is the text of "message" up to what can follow it in an answer.
+var messageText = regexp.MustCompile(`(?s)("message"\s*:\s*")(.*?)("\s*(?:,\s*"(?:status|options|pull_request_url)"\s*:|\}))`)
+
+// escaped mends the message of an answer in which a model forgot to escape quotation marks and new lines.
+func escaped(text string) string {
+	return messageText.ReplaceAllStringFunc(text, func(all string) string {
+		part := messageText.FindStringSubmatch(all)
+		var b strings.Builder
+		after := false // a backslash
+		for _, r := range part[2] {
+			switch {
+			case r == '"' && !after:
+				b.WriteString(`\"`)
+			case r == '\n':
+				b.WriteString(`\n`)
+			case r == '\r':
+			case r == '\t':
+				b.WriteString(`\t`)
+			default:
+				b.WriteRune(r)
+			}
+			after = r == '\\' && !after
+		}
+		return part[1] + b.String() + part[3]
+	})
 }
 
 func readAnswer(raw json.RawMessage) (o Outcome, ok bool) {

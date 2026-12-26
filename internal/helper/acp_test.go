@@ -70,8 +70,17 @@ func fakeACP(traits []string) {
 				say("old", `{"status":"done","message":"the past"}`)
 				update(`"sessionUpdate":"tool_call","toolCallId":"old","kind":"execute","status":"completed"`)
 			}
-			answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}}`)
-		case "session/set_mode":
+			switch {
+			case is("noauto"):
+				answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}`)
+			case is("inauto"):
+				answer(`{"sessionId":"ses_1","configOptions":[{"id":"m","category":"mode","currentValue":"auto","options":[{"value":"auto"}]}]}`)
+			case is("option"):
+				answer(`{"sessionId":"ses_1","configOptions":[{"id":"m","category":"mode","currentValue":"ask","options":[{"value":"auto"}]}]}`)
+			default:
+				answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}}`)
+			}
+		case "session/set_mode", "session/set_config_option":
 			answer(`{}`)
 		case "session/prompt":
 			switch {
@@ -168,6 +177,61 @@ func TestACPAllowsAll(t *testing.T) {
 	turn.Do(context.Background())
 	if log := sh(t, turn.Copy.Work, "cat log"); strings.Count(log, `"optionId":"yes"`) != 5 {
 		t.Errorf("an agent that was allowed everything is refused something:\n%s", log)
+	}
+}
+
+// TestACPMode: the agent is put into the mode in which it judges by itself. One that needs it and does
+// not have it is not started, and is allowed everything only after the person switched it on by name.
+func TestACPMode(t *testing.T) {
+	yes := true
+	for _, c := range []struct {
+		traits    string
+		consented bool
+		set       string
+		allowed   int // of the five questions
+		refused   bool
+	}{
+		{"", false, `"modeId":"auto"`, 2, false},
+		{"", true, `"modeId":"auto"`, 2, false},
+		{"option", false, `"configId":"m"`, 2, false},
+		{"inauto", false, "", 2, false},
+		{"noauto", false, "", 0, true},
+		{"noauto", true, "", 5, false},
+	} {
+		turn, _, _ := acpTurn(t, acp{mode: "auto", must: true}, c.traits)
+		if c.consented {
+			turn.Config.Agents = map[string]AgentConfig{"fake": {Enabled: &yes}}
+		}
+		o := turn.Do(context.Background())
+		log := sh(t, turn.Copy.Work, "cat log")
+		if refused := o.Failure == "agent_error" && strings.Contains(o.Detail, "enable fake"); refused != c.refused || refused == strings.Contains(log, "session/prompt") {
+			t.Errorf("%+v: %+v", c, o)
+		}
+		if strings.Count(log, `"optionId":"yes"`) != c.allowed || strings.Contains(log, "session/set_") != (c.set != "") || !strings.Contains(log, c.set) {
+			t.Errorf("%+v:\n%s", c, log)
+		}
+	}
+}
+
+// TestOurTool: a tool of Taskonimo is known by what the program says, never by the words of the model.
+func TestOurTool(t *testing.T) {
+	c := &acpTalk{t: Turn{Copy: Copy{Root: t.TempDir()}}}
+	for raw, want := range map[string]string{
+		`{"name":"mcp__taskonimo__get_task","kind":"other"}`:                                                                 "get task",
+		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"taskonimo","ToolName":"get_task"}}`:              "get task",
+		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"mail","ToolName":"taskonimo.get_task"}}`:         "",
+		`{"name":"call_mcp_tool","kind":"execute","title":"mcp__taskonimo__get_task"}`:                                       "",
+		`{"name":"run_command","kind":"execute","rawInput":{"ServerName":"taskonimo","ToolName":"get_task","command":"x"}}`:  "",
+		`{"name":"run_command","kind":"execute","title":"taskonimo.get_task","rawInput":{"command":"taskonimo.get_task x"}}`: "",
+	} {
+		var tool acpTool
+		if err := json.Unmarshal([]byte(raw), &tool); err != nil {
+			t.Fatal(err)
+		}
+		step, detail, _ := c.describe(&tool)
+		if c.harmless(&tool) != (want != "") || (step == "taskonimo") != (want != "") || (want != "" && detail != want) {
+			t.Errorf("%s: %s %q, harmless %v", raw, step, detail, c.harmless(&tool))
+		}
 	}
 }
 

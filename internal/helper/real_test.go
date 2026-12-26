@@ -20,10 +20,12 @@ import (
 // TestRealAgent gives a small task to an agent that is installed and signed in here, in a new
 // repository: a tool of Taskonimo, a commit, a question, and the answer to it in a new process.
 //
+// ENABLED=1 is the person's "enable" of an agent without its own protection here.
+//
 //	AGENT=codex go test -tags real -count=1 -v -run TestRealAgent ./internal/helper
 func TestRealAgent(t *testing.T) {
-	agent, ok := agentOf(os.Getenv("AGENT"))
-	if !ok {
+	agent := anyAgent(os.Getenv("AGENT"))
+	if agent.Code == "" {
 		t.Skip("AGENT does not name one")
 	}
 	program := agent.find(os.Getenv("PATH"))
@@ -81,10 +83,10 @@ func TestRealAgent(t *testing.T) {
 	if access.File, err = mcpFile(dir, access.URL, access.Token); err != nil {
 		t.Fatal(err)
 	}
-	conversation := ""
+	conversation, enabled := "", os.Getenv("ENABLED") != ""
 	turn := Turn{
 		Agent: agent, Program: program, Path: os.Getenv("PATH"), Copy: place, Run: runA, MCP: access,
-		Config: Config{PermissionMode: "auto"}, Silence: 3 * time.Minute, Grace: 5 * time.Second,
+		Config: Config{PermissionMode: "auto", Agents: map[string]AgentConfig{agent.Code: {Enabled: &enabled}}}, Silence: 3 * time.Minute, Grace: 5 * time.Second,
 		Instructions: "You work on a task from Taskonimo, and nobody watches you work. The tools of Taskonimo are in the MCP server \"taskonimo\". Do not push.",
 		Prompt:       "Read the task DEMO-1 with the taskonimo tool get_task and do it. Commit the change with Git. Then do not finish: ask me which punctuation mark to add at the end of the line, with two options.",
 		OnOpened:     func(id string) { conversation = id },

@@ -2,7 +2,7 @@
 
 A small program for your own computer. It takes the tasks you give to an agent in
 [Taskonimo](https://app.taskonimo.com) and starts your own AI agent on them: Claude Code, Codex, OpenCode,
-Antigravity, Grok, Kiro, Muse Code or Pi.
+Antigravity, Grok, Kiro or Muse Code.
 
 - It only makes outgoing requests to your Taskonimo server. It opens no port.
 - It starts the agent you installed and signed in to. It never reads, stores or sends your credentials for the
@@ -54,12 +54,11 @@ several, you choose one in the task. A newly installed or signed-in agent appear
 |---|---|---|
 | Claude Code | `claude` | in its permission mode, `auto` by default |
 | Codex | `codex` | in its sandbox; its automatic review decides about what needs more |
-| Antigravity | `antigravity` | what it asks about is refused, except files in the copy of the project and the tools of Taskonimo |
-| Grok | `grok` | in its `auto` permission mode; the rest as with Antigravity |
-| Muse Code | `muse` | as with Antigravity |
+| Antigravity | `antigravity` | in its `auto` mode; what it still asks about is refused, except files in the copy of the project and the tools of Taskonimo. Where that mode is not available (it needs Antigravity's sandbox and an account that has it), a task fails and says so, unless you `enable` it: then it runs every command without asking |
+| Grok | `grok` | in its `auto` permission mode; what it still asks about is refused as with Antigravity |
+| Muse Code | `muse` | what it asks about is refused as with Antigravity |
 | OpenCode | `opencode` | **off until you enable it**: it runs every command without asking |
 | Kiro | `kiro` | **off until you enable it**: everything it asks about is allowed, because it cannot work otherwise |
-| Pi | `pi` | **off until you enable it**: it runs every command without asking and has no protection of its own |
 
 An agent reads text that other people wrote: tasks, comments, web pages. Such a text may try to make it do something
 else. The agents that are off by default have nothing between such a text and your computer, so enable them only where

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -49,7 +50,7 @@ func TestScan(t *testing.T) {
 	}
 	want := map[string]string{
 		"claude": "on ", "codex": "on is not signed in. Run: codex login", "grok": "on is not signed in. Run: grok login",
-		"antigravity": "off ", "kiro": "on ", "pi": "off ",
+		"antigravity": "off ", "kiro": "on ",
 	}
 	for code, w := range want {
 		if got[code] != w {
@@ -64,20 +65,33 @@ func TestScan(t *testing.T) {
 // TestRiskNeedsConsent: an agent that asks nobody is not used until the person says so.
 func TestRiskNeedsConsent(t *testing.T) {
 	for _, a := range Agents {
-		risky := a.Code == "opencode" || a.Code == "kiro" || a.Code == "pi"
+		risky := a.Code == "opencode" || a.Code == "kiro"
 		if (a.Risk != "") != risky || (Config{}).allowed(a) == risky {
 			t.Errorf("%s: risk %q", a.Code, a.Risk)
 		}
 		if d, ok := a.driver.(acp); ok && d.allow && a.Risk == "" {
 			t.Errorf("%s is allowed everything without a word about it", a.Code)
 		}
+		if d, ok := a.driver.(acp); ok && d.must != (a.Unguarded != "") {
+			t.Errorf("%s: unguarded %q", a.Code, a.Unguarded)
+		}
 	}
+}
+
+// anyAgent is an agent also when it is not offered yet.
+func anyAgent(code string) Agent {
+	all := append(slices.Clone(Agents), notYet...)
+	i := slices.IndexFunc(all, func(a Agent) bool { return a.Code == code })
+	if i < 0 {
+		return Agent{}
+	}
+	return all[i]
 }
 
 func drive(t *testing.T, code, script string) (turn Turn, steps *[]string, opened *string) {
 	t.Helper()
 	turn = turnOf(t, script)
-	turn.Agent, _ = agentOf(code)
+	turn.Agent = anyAgent(code)
 	turn.Copy.Root = "/copy"
 	turn.MCP = MCP{URL: "https://x.example/mcp", Token: "tkm_run_x", Dir: t.TempDir()}
 	steps, opened = new([]string), new(string)
@@ -202,6 +216,10 @@ func TestLastAnswer(t *testing.T) {
 		`{"status":"done","message":"first"} then {"status":"failed","message":"last"}`:     "last",
 		`{"status":"done"} {"message":"x"} { "status": `:                                    "",
 		"nothing": "",
+		// Not JSON: what a model wrote in a real turn, and its kin.
+		`{"status": "done", "message": "It reads "goodbye." instead of "hello". Done.", "pull_request_url": ""}`: `It reads "goodbye." instead of "hello". Done.`,
+		"{\"status\":\"done\",\"message\":\"say \\\"a\\\", \"b\"\nand C:\\\\\"}":                                 "say \"a\", \"b\"\nand C:\\",
+		`{"message": "the "last" one" , "status": "done"}`:                                                       `the "last" one`,
 	} {
 		o, _ := readAnswer(lastAnswer([]string{text, "and some words"}))
 		if o.Message != want {

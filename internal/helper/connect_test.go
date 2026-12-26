@@ -303,7 +303,7 @@ func TestConnectWithOtherAgents(t *testing.T) {
 	dir, h, repo := onlyAgents(t), newHome(t), newRepo(t)
 	s := newConnectServer(t, "approved")
 	out, _, _, err := connect(t, h, repo, s.URL)
-	if !errors.Is(err, ErrTold) || !strings.Contains(out, "Codex — https://") || !strings.Contains(out, "Pi — https://") {
+	if !errors.Is(err, ErrTold) || !strings.Contains(out, "Codex — https://") || !strings.Contains(out, "Muse Code — https://") || strings.Contains(out, "Pi —") {
 		t.Errorf("no agent: %v %s", err, out)
 	}
 	program(t, dir, "opencode", "exit 1")
@@ -318,6 +318,13 @@ func TestConnectWithOtherAgents(t *testing.T) {
 	}
 	if out, started, _, err := connect(t, h, repo, s.URL); err != nil || !started || !strings.Contains(out, "AI agents of this computer: OpenCode") || !strings.Contains(s.bodies, `"agents":["opencode"]`) {
 		t.Errorf("OpenCode is switched on: %v %s\n%s", err, out, s.bodies)
+	}
+	b.Reset()
+	if err := setup.Switch("antigravity", true); err != nil || !strings.Contains(b.String(), "without asking where its Auto mode is not available") {
+		t.Errorf("enable Antigravity: %v %s", err, b.String())
+	}
+	if err := setup.Switch("pi", true); !errors.Is(err, ErrTold) {
+		t.Errorf("an agent that is not offered is switched on: %v", err)
 	}
 	if err := setup.Switch("opencode", false); err != nil {
 		t.Error(err)

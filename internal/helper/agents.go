@@ -26,6 +26,9 @@ type Agent struct {
 	// Risk: it does everything the model wants on this computer without asking anybody. Such an agent
 	// works here only after the person said so. The text says it as the rest of a sentence.
 	Risk string
+	// Unguarded is a Risk only where the agent's own protection is missing, which shows when a task
+	// begins. There it works only after the person switched it on by name.
+	Unguarded string
 }
 
 // runner starts the program of an agent with arguments and answers its output.
@@ -64,8 +67,10 @@ var Agents = []Agent{
 	{
 		Code: "antigravity", Name: "Antigravity", Install: "https://antigravity.google",
 		programs: []string{"agy", "antigravity"},
-		driver:   acp{args: []string{"acp", "--process-per-session"}},
-		check:    signedIn("agy login", "login", "--status"),
+		// Without its auto mode it asks about every command, and a refusal ends its turn.
+		driver:    acp{args: []string{"acp", "--process-per-session"}, mode: "auto", must: true},
+		check:     signedIn("agy login", "login", "--status"),
+		Unguarded: "runs every command without asking where its Auto mode is not available",
 	},
 	{
 		Code: "grok", Name: "Grok", Install: "https://x.ai/cli",
@@ -90,6 +95,10 @@ var Agents = []Agent{
 		programs: []string{"muse"},
 		driver:   acp{args: []string{"acp"}, env: []string{"MUSE_EXPERIMENTAL_ACP=on"}},
 	},
+}
+
+// notYet are agents with a driver that did no real task so far. Nobody is offered them.
+var notYet = []Agent{
 	{
 		Code: "pi", Name: "Pi", Install: "https://github.com/earendil-works/pi",
 		programs: []string{"pi"},
@@ -107,6 +116,12 @@ func agentOf(code string) (Agent, bool) {
 }
 
 func (a Agent) lost(said string) bool { return a.gone != nil && a.gone.MatchString(said) }
+
+// consented: the person switched the agent on by name, and was told what it does.
+func (c Config) consented(a Agent) bool {
+	on := c.Agents[a.Code].Enabled
+	return on != nil && *on
+}
 
 // signedIn is the check of an agent whose command answers with its exit code.
 func signedIn(command string, args ...string) func(context.Context, runner) string {

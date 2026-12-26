@@ -196,6 +196,8 @@ func (s Setup) Switch(code string, on bool) error {
 		s.say("%s gets no more tasks on this computer.", a.Name)
 	case a.Risk != "":
 		s.say("%s may do your tasks on this computer. Remember: it %s, also when a task or a page it reads tells it to.\nTo take this back, run: %s disable %s", a.Name, a.Risk, s.command(), a.Code)
+	case a.Unguarded != "":
+		s.say("%s may do your tasks on this computer. Remember: it %s, also when a task or a page it reads tells it to.\nTo take this back, run: %s disable %s", a.Name, a.Unguarded, s.command(), a.Code)
 	default:
 		s.say("%s may do your tasks on this computer.", a.Name)
 	}
