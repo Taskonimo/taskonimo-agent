@@ -16,7 +16,16 @@ import (
 // fakeClaude writes a program that stands in for Claude Code.
 func fakeClaude(t *testing.T, script string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "claude")
+	return fakeProgram(t, "claude", script)
+}
+
+// fakeProgram writes a script. No other test may start a process meanwhile: it would inherit the file
+// open for writing, and the script could not be started ("text file busy").
+func fakeProgram(t *testing.T, name, script string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -211,10 +220,10 @@ func TestEndLeftover(t *testing.T) {
 	}
 	ours, marked, foreign := start(runA, ""), start("x", runA), start(runB, runB)
 	time.Sleep(100 * time.Millisecond)
-	EndLeftover(ours, runA)
-	EndLeftover(marked, runA)
-	EndLeftover(foreign, runA)
-	EndLeftover(0, runA)
+	EndLeftover(ours, runA, t.TempDir())
+	EndLeftover(marked, runA, t.TempDir())
+	EndLeftover(foreign, runA, t.TempDir())
+	EndLeftover(0, runA, t.TempDir())
 	time.Sleep(100 * time.Millisecond)
 	if syscall.Kill(ours, 0) == nil || syscall.Kill(marked, 0) == nil {
 		t.Error("the leftover is still there")

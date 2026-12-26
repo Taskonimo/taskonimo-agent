@@ -81,7 +81,7 @@ func (h *Helper) Run(ctx context.Context) error {
 	h.looks = make(chan struct{}, 1)
 	for _, run := range h.Home.knownRuns() {
 		if s := h.Home.loadRun(run); s.PID != 0 {
-			EndLeftover(s.PID, run)
+			EndLeftover(s.PID, run, s.Copy.Root)
 			s.PID = 0
 			_ = h.Home.saveRun(s)
 		}

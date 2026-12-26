@@ -201,6 +201,11 @@ wait:
 			break wait
 		}
 	}
+	stopped := silent || ctx.Err() != nil // the agent did not come to an end by itself
+	var known map[int]int
+	if stopped && !gone {
+		known = strays(processes(t.Run), pid, nil, t.Copy.Root) // before they lose their parent
+	}
 	if !gone {
 		if over && talk != nil {
 			_ = talk.Close() // the turn is over: a program that listens ends by itself
@@ -215,6 +220,9 @@ wait:
 		}
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL) // whatever the agent left running
+	if stopped {
+		endStrays(t.Run, t.Copy.Root, known, t.Grace)
+	}
 	if !over {
 		s = <-read
 	}
@@ -270,20 +278,21 @@ func endGroup(pid int, grace time.Duration, exited <-chan error) error {
 	return <-exited
 }
 
-// EndLeftover ends an agent that outlived a helper which was killed. The process is taken for the
-// agent of this run only if its command line or its environment names the run.
-func EndLeftover(pid int, run string) {
-	if pid <= 1 || !names(pid, run) {
-		return
-	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	for range 50 {
-		if syscall.Kill(pid, 0) != nil {
-			break
+// EndLeftover ends an agent that outlived a helper which was killed, and the commands of its run that
+// work in root, the copy of the task. The process is taken for the agent of this run only if its command
+// line or its environment names the run.
+func EndLeftover(pid int, run, root string) {
+	const grace = 5 * time.Second
+	var known map[int]int
+	if pid > 1 && names(pid, run) {
+		known = strays(processes(run), pid, nil, root)
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		for began := time.Now(); time.Since(began) < grace && syscall.Kill(pid, 0) == nil; {
+			time.Sleep(100 * time.Millisecond)
 		}
-		time.Sleep(100 * time.Millisecond)
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	endStrays(run, root, known, grace)
 }
 
 func names(pid int, run string) bool {

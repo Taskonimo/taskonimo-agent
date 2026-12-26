@@ -89,6 +89,13 @@ A reply in the task may not be enough to allow a refused action. To allow it, ei
 settings of your agent, or choose "Open in terminal" in the task, confirm the action there and press "Continue" in
 Taskonimo.
 
+## Stopping
+
+"Stop" in the task ends the agent and the commands it started, also those it detached from itself (`nohup`), as long as
+they work in the copy of the project. It does not end what others may use: a background service of an agent, such as
+`opencode serve --service`, or a program that went to another folder. On macOS a detached program that belongs to the
+system may stay, because macOS does not tell which task it came from.
+
 ## Development
 
 `mise run test`, `mise run build`. The messages exchanged with the server are in `internal/proto/testdata`, a copy of
