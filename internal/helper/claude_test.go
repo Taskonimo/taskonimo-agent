@@ -31,8 +31,8 @@ func result(answer string) string {
 
 func turnOf(t *testing.T, script string) Turn {
 	dir := t.TempDir()
-	return Turn{Claude: fakeClaude(t, script), Copy: Copy{Root: dir, Work: dir}, Run: runA, Prompt: "Hello", Instructions: "Be good",
-		MCPConfig: "/x/mcp", Config: Config{PermissionMode: "auto"}, Silence: 10 * time.Second, Grace: time.Second}
+	return Turn{Agent: Agents[0], Program: fakeClaude(t, script), Copy: Copy{Root: dir, Work: dir}, Run: runA, Prompt: "Hello", Instructions: "Be good",
+		MCP: MCP{File: "/x/mcp"}, Config: Config{PermissionMode: "auto"}, Silence: 10 * time.Second, Grace: time.Second}
 }
 
 // TestRecordedTurn reads a recorded stream of the real Claude Code: the question comes out whole, the
@@ -47,7 +47,7 @@ func TestRecordedTurn(t *testing.T) {
 	var steps []string
 	opened := 0
 	turn.OnStep = func(step, detail string) { steps = append(steps, step+": "+detail) }
-	turn.OnOpened = func() { opened++ }
+	turn.OnOpened = func(string) { opened++ }
 	o := turn.Do(context.Background())
 	if o.Status != proto.Waiting || !strings.Contains(o.Message, "git push` failed") || opened != 1 {
 		t.Errorf("%+v, opened %d", o, opened)
@@ -119,7 +119,7 @@ func TestOutcomes(t *testing.T) {
 		}
 	}
 	missing := turnOf(t, "")
-	missing.Claude = "/nowhere/claude"
+	missing.Program = "/nowhere/claude"
 	if o := missing.Do(context.Background()); o.Failure != "agent_missing" {
 		t.Errorf("no agent: %+v", o)
 	}
@@ -144,8 +144,9 @@ func TestAgentIsCalled(t *testing.T) {
 	if !strings.Contains(env, "PATH=/my/bin:") || strings.Contains(env, "CLAUDECODE") {
 		t.Errorf("env %s", env)
 	}
-	turn.Resume, turn.Config = true, Config{PermissionMode: "acceptEdits", OwnMCPServers: true, Model: "opus"}
-	got := strings.Join(turn.args(), " ")
+	turn.Conversation, turn.Config = runA, Config{PermissionMode: "acceptEdits", OwnMCPServers: true, Model: "opus"}
+	called, _, _, _ := claude{}.command(turn)
+	got := strings.Join(called, " ")
 	if !strings.HasSuffix(got, "--model opus --resume "+runA) || strings.Contains(got, "strict") || !strings.Contains(got, "--permission-mode acceptEdits") {
 		t.Errorf("args %s", got)
 	}
@@ -197,8 +198,9 @@ func TestAgentIsEnded(t *testing.T) {
 
 // TestEndLeftover: only a process that names the run is ended.
 func TestEndLeftover(t *testing.T) {
-	start := func(arg string) int {
+	start := func(arg, env string) int {
 		cmd := exec.Command(fakeClaude(t, "sleep 60"), arg)
+		cmd.Env = append(os.Environ(), runMark+"="+env)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -207,13 +209,14 @@ func TestEndLeftover(t *testing.T) {
 		t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 		return cmd.Process.Pid
 	}
-	ours, foreign := start(runA), start(runB)
+	ours, marked, foreign := start(runA, ""), start("x", runA), start(runB, runB)
 	time.Sleep(100 * time.Millisecond)
 	EndLeftover(ours, runA)
+	EndLeftover(marked, runA)
 	EndLeftover(foreign, runA)
 	EndLeftover(0, runA)
 	time.Sleep(100 * time.Millisecond)
-	if syscall.Kill(ours, 0) == nil {
+	if syscall.Kill(ours, 0) == nil || syscall.Kill(marked, 0) == nil {
 		t.Error("the leftover is still there")
 	}
 	if syscall.Kill(foreign, 0) != nil {

@@ -1,0 +1,223 @@
+package helper
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Agent is one AI agent the helper can start. The server knows it by its code.
+type Agent struct {
+	Code, Name string
+	Install    string   // where a person gets it
+	programs   []string // its file, by the names it may have
+	places     []string // where it is usually installed, besides the PATH; ~ is the home folder
+	driver     driver
+	// check says what is missing, as the rest of a sentence that begins with the name; "" when it can work.
+	check func(ctx context.Context, run runner) string
+	// gone matches what it says about a conversation it does not have.
+	gone *regexp.Regexp
+	// Risk: it does everything the model wants on this computer without asking anybody. Such an agent
+	// works here only after the person said so. The text says it as the rest of a sentence.
+	Risk string
+	// Unguarded is a Risk only where the agent's own protection is missing, which shows when a task
+	// begins. There it works only after the person switched it on by name.
+	Unguarded string
+}
+
+// runner starts the program of an agent with arguments and answers its output.
+type runner func(ctx context.Context, args ...string) (string, error)
+
+const checkTime = 30 * time.Second
+
+func runnerOf(program, path string) runner {
+	return func(ctx context.Context, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, program, args...)
+		cmd.Env = agentEnv(path)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.Output()
+		return string(out), err
+	}
+}
+
+// Agents in the order they are offered.
+var Agents = []Agent{
+	{
+		Code: "claude", Name: "Claude Code", Install: "https://claude.com/claude-code",
+		programs: []string{"claude"}, places: []string{"~/.claude/local"},
+		driver: claude{}, check: checkClaude, gone: regexp.MustCompile("No conversation found"),
+	},
+	{
+		Code: "codex", Name: "Codex", Install: "https://github.com/openai/codex",
+		programs: []string{"codex"},
+		driver:   codex{}, check: checkCodex, gone: regexp.MustCompile(`(?i)no (rollout|saved session|conversation|thread) found|(thread|session|conversation) not found`),
+	},
+	{
+		Code: "opencode", Name: "OpenCode", Install: "https://opencode.ai",
+		programs: []string{"opencode"}, places: []string{"~/.opencode/bin"},
+		driver: acp{args: []string{"acp"}}, // works without an account
+		Risk:   "runs every command without asking, unless its own settings say otherwise",
+	},
+	{
+		Code: "antigravity", Name: "Antigravity", Install: "https://antigravity.google",
+		programs: []string{"agy", "antigravity"},
+		// Without its auto mode it asks about every command, and a refusal ends its turn.
+		driver:    acp{args: []string{"acp", "--process-per-session"}, mode: "auto", must: true},
+		check:     signedIn("agy login", "login", "--status"),
+		Unguarded: "runs every command without asking where its Auto mode is not available",
+	},
+	{
+		Code: "grok", Name: "Grok", Install: "https://x.ai/cli",
+		programs: []string{"grok"}, places: []string{"~/.grok/bin"},
+		driver: acp{args: []string{"--permission-mode", "auto", "agent", "stdio"}, mode: "auto"},
+		check: func(ctx context.Context, run runner) string {
+			if out, err := run(ctx, "models"); err != nil || strings.Contains(out, "not authenticated") {
+				return "is not signed in. Run: grok login"
+			}
+			return ""
+		},
+	},
+	{
+		Code: "kiro", Name: "Kiro", Install: "https://kiro.dev/docs/cli",
+		programs: []string{"kiro-cli"},
+		driver:   acp{args: []string{"acp"}, allow: true},
+		check:    signedIn("kiro-cli login", "whoami"),
+		Risk:     "has nobody to ask here, so everything it asks for would be allowed",
+	},
+	{
+		Code: "muse", Name: "Muse Code", Install: "https://dev.meta.ai/docs/muse-code",
+		programs: []string{"muse"},
+		// In a folder it does not trust it starts no MCP server, also not ours, and does not say so.
+		driver: acp{args: []string{"acp", "--trust-workspace"}, env: []string{"MUSE_EXPERIMENTAL_ACP=on"}},
+	},
+}
+
+// notYet are agents with a driver that did no real task so far. Nobody is offered them.
+var notYet = []Agent{
+	{
+		Code: "pi", Name: "Pi", Install: "https://github.com/earendil-works/pi",
+		programs: []string{"pi"},
+		driver:   pi{}, gone: regexp.MustCompile("No session found"),
+		Risk: "runs every command without asking and has no protection of its own",
+	},
+}
+
+func agentOf(code string) (Agent, bool) {
+	i := slices.IndexFunc(Agents, func(a Agent) bool { return a.Code == code })
+	if i < 0 {
+		return Agent{}, false
+	}
+	return Agents[i], true
+}
+
+func (a Agent) lost(said string) bool { return a.gone != nil && a.gone.MatchString(said) }
+
+// consented: the person switched the agent on by name, and was told what it does.
+func (c Config) consented(a Agent) bool {
+	on := c.Agents[a.Code].Enabled
+	return on != nil && *on
+}
+
+// signedIn is the check of an agent whose command answers with its exit code.
+func signedIn(command string, args ...string) func(context.Context, runner) string {
+	return func(ctx context.Context, run runner) string {
+		if _, err := run(ctx, args...); err != nil {
+			return "is not signed in. Run: " + command
+		}
+		return ""
+	}
+}
+
+// find looks where the person's shell would, and where the agent is usually installed.
+func (a Agent) find(path string) string {
+	home, _ := os.UserHomeDir()
+	dirs := filepath.SplitList(path)
+	for _, p := range append(slices.Clone(a.places), "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin") {
+		dirs = append(dirs, strings.Replace(p, "~", home, 1))
+	}
+	for _, name := range a.programs {
+		for _, dir := range dirs {
+			file := filepath.Join(dir, name)
+			if info, err := os.Stat(file); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 && filepath.IsAbs(file) {
+				return file
+			}
+		}
+	}
+	return ""
+}
+
+// AgentConfig is what the person decided about one agent on this computer.
+type AgentConfig struct {
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// allowed: an agent works here unless the person switched it off; one with a risk only when they
+// switched it on.
+func (c Config) allowed(a Agent) bool {
+	if on := c.Agents[a.Code].Enabled; on != nil {
+		return *on
+	}
+	return a.Risk == ""
+}
+
+// Found is an agent that is installed on this computer.
+type Found struct {
+	Agent
+	Program string
+	Off     bool   // the person has to switch it on
+	Missing string // what it needs before it can work, "" for nothing
+}
+
+// Ready: it can be given a task.
+func (f Found) Ready() bool { return !f.Off && f.Missing == "" }
+
+// installed are the agents of this computer, without a look at whether they can work.
+func installed(c Config) (all []Found) {
+	for _, a := range Agents {
+		if file := a.find(c.Path); file != "" {
+			all = append(all, Found{Agent: a, Program: file, Off: !c.allowed(a)})
+		}
+	}
+	return all
+}
+
+// same tells whether two looks found the same programs with the same decisions of the person.
+func same(a, b []Found) bool {
+	return slices.EqualFunc(a, b, func(x, y Found) bool { return x.Code == y.Code && x.Program == y.Program && x.Off == y.Off })
+}
+
+// ready are the codes of the agents that can be given a task.
+func ready(all []Found) []string {
+	codes := []string{}
+	for _, f := range all {
+		if f.Ready() {
+			codes = append(codes, f.Code)
+		}
+	}
+	return codes
+}
+
+// Scan finds the agents of this computer and checks those that are switched on.
+func Scan(ctx context.Context, c Config) []Found {
+	all := installed(c)
+	ctx, cancel := context.WithTimeout(ctx, checkTime)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range all {
+		f := &all[i]
+		if f.Off || f.check == nil {
+			continue
+		}
+		wg.Go(func() {
+			f.Missing = f.check(ctx, runnerOf(f.Program, c.Path))
+		})
+	}
+	wg.Wait()
+	return all
+}

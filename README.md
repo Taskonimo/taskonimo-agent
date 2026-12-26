@@ -1,11 +1,12 @@
 # taskonimo-agent
 
 A small program for your own computer. It takes the tasks you give to an agent in
-[Taskonimo](https://app.taskonimo.com) and starts your own Claude Code on them.
+[Taskonimo](https://app.taskonimo.com) and starts your own AI agent on them: Claude Code, Codex, OpenCode,
+Antigravity, Grok, Kiro or Muse Code.
 
 - It only makes outgoing requests to your Taskonimo server. It opens no port.
-- It starts the `claude` program you installed and signed in to. It never reads, stores or sends your
-  credentials for Claude or for Git.
+- It starts the agent you installed and signed in to. It never reads, stores or sends your credentials for the
+  agent or for Git.
 - Every task is done in a separate copy of the project (a Git worktree) on its own branch. Your files and your
   current branch stay as they are.
 - Taskonimo receives the agent's messages, short descriptions of its steps, the result, this computer's name and the
@@ -16,7 +17,7 @@ It uses the Go standard library only.
 
 ## Connecting a computer
 
-Run this in the folder of your project, a Git repository, with Claude Code installed and signed in (the page "AI agents" in Taskonimo shows it for your server):
+Run this in the folder of your project, a Git repository, with one of the agents installed and signed in (the page "AI agents" in Taskonimo shows it for your server):
 
 ```sh
 curl -fsSL https://app.taskonimo.com/agent | sh
@@ -33,20 +34,45 @@ revoke it on the page "AI agents" at any time.
 | Command | Does |
 |---|---|
 | `taskonimo-agent connect --server URL` | connects the project in the current folder |
-| `taskonimo-agent status` | shows the connection, the projects and the current task |
+| `taskonimo-agent status` | shows the connection, the projects, the agents and the current task |
+| `taskonimo-agent enable AGENT` | lets an agent do your tasks on this computer |
+| `taskonimo-agent disable AGENT` | no longer lets it |
 | `taskonimo-agent run` | works in the foreground |
 | `taskonimo-agent disconnect` | stops the service and forgets the connection |
 
+The program is installed as `~/.taskonimo/bin/taskonimo-agent`. When your shell does not find `taskonimo-agent`, use the
+full path.
+
 macOS and Linux, on arm64 and amd64.
+
+## Agents
+
+The program finds the agents of this computer by itself and tells Taskonimo which of them can work. When there are
+several, you choose one in the task. A newly installed or signed-in agent appears within some minutes, without a restart.
+
+| Agent | `AGENT` | How it works here |
+|---|---|---|
+| Claude Code | `claude` | in its permission mode, `auto` by default |
+| Codex | `codex` | in its sandbox; its automatic review decides about what needs more |
+| Antigravity | `antigravity` | in its `auto` mode; what it still asks about is refused, except files in the copy of the project and the tools of Taskonimo. Where that mode is not available (it needs Antigravity's sandbox and an account that has it), a task fails and says so, unless you `enable` it: then it runs every command without asking |
+| Grok | `grok` | in its `auto` permission mode; what it still asks about is refused as with Antigravity |
+| Muse Code | `muse` | its automatic review decides; what it still asks about is refused as with Antigravity. The folder of the task is trusted, so the skills, rules and MCP servers of the project are used. |
+| OpenCode | `opencode` | **off until you enable it**: it runs every command without asking |
+| Kiro | `kiro` | **off until you enable it**: everything it asks about is allowed, because it cannot work otherwise |
+
+An agent reads text that other people wrote: tasks, comments, web pages. Such a text may try to make it do something
+else. The agents that are off by default have nothing between such a text and your computer, so enable them only where
+you accept that, for example on a separate computer or in a container.
 
 ## Settings
 
 `~/.taskonimo/config.json`:
 
 - `permissionMode`: Claude Code's permission mode, `auto` by default. See [Questions and permissions](#questions-and-permissions).
-- `ownMcpServers`: `true` lets the agent use the MCP servers you set up in Claude Code. `false` by default, because the
-  agent works unattended and reads text written by other people.
-- `model`: the model to use; empty means your own default.
+- `ownMcpServers`: `true` lets Claude Code and Codex use the MCP servers you set up in them. `false` by default, because
+  the agent works unattended and reads text written by other people. The other agents always use their own servers too.
+- `model`: the model of Claude Code; empty means your own default. The other agents use the model you chose in them.
+- `agents`: what `enable` and `disable` wrote.
 
 ## Questions and permissions
 
@@ -54,19 +80,22 @@ These are two different things:
 
 - **Questions about the task** always reach you. The agent stops, its question appears in the task in Taskonimo, and it
   goes on from the same place after your answer. No setting here changes that.
-- **Permission prompts of Claude Code** ("may I run this command?") have nobody to answer them, because the agent works
-  unattended. The permission mode decides what is allowed, and whatever it would ask about is refused. A refusal does
+- **Permission prompts of the agent** ("may I run this command?") have nobody to answer them, because the agent works
+  unattended. What is allowed without a person is in the table of [agents](#agents); the rest is refused. A refusal does
   not end the task: the agent looks for another way, and is told to say in the task what was refused when it cannot do
   without it.
 
-A reply in the task may not be enough to allow a refused action. To allow it, either add a permission for it to your
-Claude Code settings, or choose "Open in terminal" in the task, confirm the action there and press "Continue" in
+A reply in the task may not be enough to allow a refused action. To allow it, either add a permission for it to the
+settings of your agent, or choose "Open in terminal" in the task, confirm the action there and press "Continue" in
 Taskonimo.
 
 ## Development
 
 `mise run test`, `mise run build`. The messages exchanged with the server are in `internal/proto/testdata`, a copy of
 `api/agent/examples` of the Taskonimo repository.
+
+`AGENT=codex go test -tags real -count=1 -v -run TestRealAgent ./internal/helper` gives a small task to an agent that is
+installed and signed in on this computer. It uses your account with the agent. Run it before a release for every agent.
 
 `scripts/e2e.sh` tests the program against a local Taskonimo server. It takes the password of a throwaway test account,
 because it signs in and approves the connection in place of a person. It is not needed to use the program and is not

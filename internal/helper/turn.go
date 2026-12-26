@@ -1,0 +1,456 @@
+package helper
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
+)
+
+// answerSchema is how every turn ends.
+const answerSchema = `{"type":"object","properties":{` +
+	`"status":{"type":"string","enum":["needs_input","done","failed"]},` +
+	`"message":{"type":"string"},` +
+	`"options":{"type":"array","maxItems":4,"items":{"type":"string"}},` +
+	`"pull_request_url":{"type":"string"}},"required":["status","message"]}`
+
+// answerRules ask for the same of an agent that cannot be held to a schema.
+const answerRules = `# How to end your turn
+
+This is the "final structured answer" the rules above speak of. The last message of your turn must be one JSON object and nothing else, without a code fence and without words before or after it. It must be valid JSON: write a quotation mark inside a text as \", a new line as \n.
+
+{"status": "needs_input" | "done" | "failed", "message": string, "options": [string], "pull_request_url": string}
+
+- "status": "needs_input" whenever "message" asks the person something or you need them to go on; "done" only when the work is finished and you ask nothing; "failed" when you cannot do the task.
+- "message": everything the person has to read. They do not see your other messages.
+- "options": two to four short ready answers to your question, or leave it out.
+- "pull_request_url": the address of the pull request you opened, or leave it out.`
+
+// Turn is one run of the agent.
+type Turn struct {
+	Agent        Agent
+	Program      string // the agent's file
+	Path         string
+	Copy         Copy
+	Run          string
+	Conversation string // the agent's own id of the conversation to go on with; empty for a new one
+	Prompt       string
+	Instructions string
+	MCP          MCP
+	Config       Config
+
+	Silence time.Duration // without output for so long the agent is given up
+	Grace   time.Duration // between asking it to end and ending it
+
+	OnStart  func(pid int)
+	OnOpened func(conversation string) // the conversation exists from now on
+	OnStep   func(step, detail string)
+}
+
+// MCP is the agent's access to Taskonimo for one turn. The token must not stand in the process list.
+type MCP struct {
+	URL, Token string
+	File       string // the same as a configuration for Claude Code
+	Dir        string // a folder of the turn, for other files an agent needs
+}
+
+// Outcome is how a turn ended.
+type Outcome struct {
+	Status, Message, PullRequest string
+	Options                      []string
+	Failure, Detail              string
+	NoConversation               bool   // the conversation to go on with is not on this computer
+	Exists                       bool   // the conversation to start is there already
+	Log                          string // what the agent wrote to stderr; only for the log here
+}
+
+// driver knows how to talk to one program.
+type driver interface {
+	// command is how the program is started. stdin is what it reads; a driver that answers the program
+	// while it works leaves it empty and writes in talk.
+	command(t Turn) (args, env []string, stdin string, err error)
+	// talk follows the output until the program ends or the turn is over.
+	talk(t Turn, in *bufio.Reader, out io.Writer) stream
+}
+
+// stream is what one run of the agent said.
+type stream struct {
+	opened    bool // the conversation began
+	signedOut bool
+	limited   bool
+	lost      bool // see Outcome.NoConversation
+	exists    bool
+	ended     bool            // the agent ended its turn itself
+	failed    bool            // … with an error
+	said      string          // the error
+	answer    json.RawMessage // the answer of an agent that keeps to the schema
+	messages  []string        // what the others said, oldest first
+}
+
+// agentEnv is the helper's environment with the PATH of the person's shell, and without the marks of
+// a Claude Code session the helper itself may have been started from.
+func agentEnv(path string) []string {
+	var env []string
+	for _, v := range os.Environ() {
+		name, _, _ := strings.Cut(v, "=")
+		if name == "CLAUDECODE" || strings.HasPrefix(name, "CLAUDE_CODE_SESSION") || name == "CLAUDE_CODE_ENTRYPOINT" || name == "CLAUDE_CODE_SSE_PORT" || name == runMark || (name == "PATH" && path != "") {
+			continue
+		}
+		env = append(env, v)
+	}
+	if path != "" {
+		env = append(env, "PATH="+path)
+	}
+	return env
+}
+
+// runMark names the run in the environment of its agent, see EndLeftover.
+const runMark = "TASKONIMO_RUN"
+
+// whole is the prompt of an agent that has no separate place for the rules.
+func (t Turn) whole() string {
+	return t.Instructions + ourServerRule + "\n\n" + answerRules + "\n\n# This turn\n\n" + t.Prompt
+}
+
+func (t Turn) opened(conversation string) {
+	if t.OnOpened != nil {
+		t.OnOpened(conversation)
+	}
+}
+
+func (t Turn) step(step, detail string) {
+	if t.OnStep != nil {
+		t.OnStep(step, detail)
+	}
+}
+
+// Do runs the agent and waits for its end. A cancelled ctx ends it with everything it started.
+func (t Turn) Do(ctx context.Context) Outcome {
+	args, env, input, err := t.Agent.driver.command(t)
+	if err != nil {
+		return Outcome{Status: proto.Failed, Failure: "agent_error", Detail: cut(err.Error(), proto.MaxFailure)}
+	}
+	cmd := exec.Command(t.Program, args...)
+	cmd.Dir, cmd.Env = t.Copy.Work, append(append(agentEnv(t.Path), env...), runMark+"="+t.Run)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // so that all of its children can be ended
+	cmd.WaitDelay = 3 * time.Second                       // a child left behind may hold the pipes
+	stderr := &tail{max: 4000}
+	cmd.Stderr = stderr
+	out, in := io.Pipe()
+	cmd.Stdout = in
+	var talk io.WriteCloser
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	} else if talk, err = cmd.StdinPipe(); err != nil {
+		return Outcome{Status: proto.Failed, Failure: "agent_error", Detail: err.Error()}
+	}
+	if err := cmd.Start(); err != nil {
+		return Outcome{Status: proto.Failed, Failure: "agent_missing", Detail: t.Agent.Name + " could not be started: " + err.Error()}
+	}
+	pid := cmd.Process.Pid
+	if t.OnStart != nil {
+		t.OnStart(pid)
+	}
+
+	alive := make(chan struct{}, 1)
+	read := make(chan stream, 1)
+	go func() {
+		s := t.Agent.driver.talk(t, bufio.NewReaderSize(&noticed{out, alive}, 1<<16), talk)
+		read <- s
+		_, _ = io.Copy(io.Discard, out) // so that a program that goes on writing can end
+	}()
+	exited := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = in.Close()
+		exited <- err
+	}()
+
+	silence := time.NewTimer(t.Silence)
+	defer silence.Stop()
+	var s stream
+	var silent, over, gone bool
+wait:
+	for {
+		select {
+		case <-alive:
+			silence.Reset(t.Silence)
+		case <-silence.C:
+			silent = true
+			break wait
+		case <-ctx.Done():
+			break wait
+		case s = <-read:
+			over = true
+			break wait
+		case err = <-exited:
+			gone = true
+			break wait
+		}
+	}
+	if !gone {
+		if over && talk != nil {
+			_ = talk.Close() // the turn is over: a program that listens ends by itself
+			select {
+			case err = <-exited:
+				gone = true
+			case <-time.After(t.Grace):
+			}
+		}
+		if !gone {
+			err = endGroup(pid, t.Grace, exited)
+		}
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL) // whatever the agent left running
+	if !over {
+		s = <-read
+	}
+	if log := stderr.String(); !s.opened && !s.ended && s.said == "" && (signIn.MatchString(log) || limit.MatchString(log)) {
+		s.failed, s.said = true, log // it did not even begin, and said why
+	}
+	o := s.outcome(t.Agent, err, silent, t.Silence)
+	o.Log = stderr.String()
+	o.NoConversation = t.Conversation != "" && !s.opened && (s.lost || t.Agent.lost(o.Log+" "+s.said))
+	o.Exists = t.Conversation == "" && !s.opened && (s.exists || strings.Contains(o.Log, "already in use"))
+	return o
+}
+
+// noticed tells about everything that is read.
+type noticed struct {
+	r     io.Reader
+	alive chan<- struct{}
+}
+
+func (n *noticed) Read(p []byte) (int, error) {
+	c, err := n.r.Read(p)
+	select {
+	case n.alive <- struct{}{}:
+	default:
+	}
+	return c, err
+}
+
+// lines calls f with every line of JSON until the output ends or f says that it is enough. A line of
+// another kind or shape is passed over: newer versions of an agent add some.
+func lines[T any](in *bufio.Reader, f func(line T, raw []byte) (enough bool)) {
+	for {
+		raw, err := in.ReadBytes('\n')
+		var l T
+		if json.Unmarshal(raw, &l) == nil && f(l, raw) {
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// endGroup asks the agent and its children to end, and ends them when they do not.
+func endGroup(pid int, grace time.Duration, exited <-chan error) error {
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	select {
+	case err := <-exited:
+		return err
+	case <-time.After(grace):
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	return <-exited
+}
+
+// EndLeftover ends an agent that outlived a helper which was killed. The process is taken for the
+// agent of this run only if its command line or its environment names the run.
+func EndLeftover(pid int, run string) {
+	if pid <= 1 || !names(pid, run) {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	for range 50 {
+		if syscall.Kill(pid, 0) != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+}
+
+func names(pid int, run string) bool {
+	id := strconv.Itoa(pid)
+	args := []string{"-ww", "-o", "command=", "-p", id}
+	if runtime.GOOS == "darwin" {
+		args = append([]string{"-E"}, args...) // with the environment
+	} else if env, err := os.ReadFile(filepath.Join("/proc", id, "environ")); err == nil && strings.Contains(string(env), runMark+"="+run) {
+		return true
+	}
+	out, err := exec.Command("ps", args...).Output()
+	return err == nil && strings.Contains(string(out), run)
+}
+
+var (
+	signIn = regexp.MustCompile(`(?i)/login|not logged in|log ?in to |not signed in|not authenticated|authentication (is )?required|unauthorized|invalid api key|no api key`)
+	limit  = regexp.MustCompile(`(?i)(usage|rate|spending|session|weekly|monthly) limit|quota|too many requests|out of credits|insufficient (credits|balance|funds)`)
+)
+
+// outcome turns what the agent said, or did not say, into the end of the turn.
+func (s stream) outcome(a Agent, exit error, silent bool, limitOf time.Duration) Outcome {
+	fail := func(code, detail string) Outcome {
+		return Outcome{Status: proto.Failed, Failure: code, Detail: cut(strings.TrimSpace(detail), proto.MaxFailure)}
+	}
+	const nothing = "The agent ended without a question or a result."
+	said := strings.TrimSpace(s.said)
+	if s.ended && !s.failed && len(s.answer) == 0 {
+		s.answer = lastAnswer(s.messages)
+	}
+	switch {
+	case silent:
+		return fail("agent_silent", fmt.Sprintf("The agent said nothing for %d minutes.", int(limitOf.Minutes())))
+	case s.ended && !s.failed && len(s.answer) > 0:
+		if o, ok := readAnswer(s.answer); ok {
+			return o
+		}
+		return fail("no_answer", nothing)
+	case s.signedOut || (s.failed && signIn.MatchString(said)):
+		return fail("not_signed_in", a.Name+" is not signed in on this computer.")
+	case s.limited || (s.failed && limit.MatchString(said)):
+		return fail("usage_limit", said)
+	case s.failed:
+		return fail("agent_error", said)
+	case s.ended:
+		// It stopped and did not say how to take it. Its last words are for the person to judge.
+		for i := len(s.messages) - 1; i >= 0; i-- {
+			if m := strings.TrimSpace(s.messages[i]); m != "" {
+				return Outcome{Status: proto.Waiting, Message: cut(m, proto.MaxMessage)}
+			}
+		}
+		return fail("no_answer", nothing)
+	}
+	detail := "The agent ended before it finished."
+	var e *exec.ExitError
+	if errors.As(exit, &e) {
+		detail = "The agent ended before it finished (" + e.String() + ")."
+	}
+	return fail("agent_stopped", detail)
+}
+
+type finalAnswer struct {
+	Status  string   `json:"status"`
+	Message string   `json:"message"`
+	Options []string `json:"options"`
+	URL     string   `json:"pull_request_url"`
+}
+
+// lastAnswer finds the last JSON object that is an answer; some agents say more around it.
+func lastAnswer(messages []string) (found json.RawMessage) {
+	for i := len(messages) - 1; i >= 0 && found == nil; i-- {
+		if found = answerIn(messages[i]); found == nil {
+			found = answerIn(escaped(messages[i]))
+		}
+	}
+	return found
+}
+
+func answerIn(text string) (found json.RawMessage) {
+	for {
+		at := strings.IndexByte(text, '{')
+		if at < 0 {
+			return found
+		}
+		text = text[at:]
+		d := json.NewDecoder(strings.NewReader(text))
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil {
+			text = text[1:]
+			continue
+		}
+		var a finalAnswer
+		if json.Unmarshal(raw, &a) == nil && a.Status != "" && a.Message != "" {
+			found = raw
+		}
+		text = text[d.InputOffset():]
+	}
+}
+
+// messageText is the text of "message" up to what can follow it in an answer.
+var messageText = regexp.MustCompile(`(?s)("message"\s*:\s*")(.*?)("\s*(?:,\s*"(?:status|options|pull_request_url)"\s*:|\}))`)
+
+// escaped mends the message of an answer in which a model forgot to escape quotation marks and new lines.
+func escaped(text string) string {
+	return messageText.ReplaceAllStringFunc(text, func(all string) string {
+		part := messageText.FindStringSubmatch(all)
+		var b strings.Builder
+		after := false // a backslash
+		for _, r := range part[2] {
+			switch {
+			case r == '"' && !after:
+				b.WriteString(`\"`)
+			case r == '\n':
+				b.WriteString(`\n`)
+			case r == '\r':
+			case r == '\t':
+				b.WriteString(`\t`)
+			default:
+				b.WriteRune(r)
+			}
+			after = r == '\\' && !after
+		}
+		return part[1] + b.String() + part[3]
+	})
+}
+
+func readAnswer(raw json.RawMessage) (o Outcome, ok bool) {
+	var a finalAnswer
+	if json.Unmarshal(raw, &a) != nil || strings.TrimSpace(a.Message) == "" {
+		return o, false
+	}
+	o = Outcome{Message: cut(strings.TrimSpace(a.Message), proto.MaxMessage)}
+	if strings.HasPrefix(a.URL, "https://") && len(a.URL) <= 500 && !strings.ContainsAny(a.URL, " \n\t") {
+		o.PullRequest = a.URL
+	}
+	switch a.Status {
+	case "needs_input":
+		o.Status = proto.Waiting
+		for _, opt := range a.Options {
+			if opt = short(opt); opt != "" && len(o.Options) < 4 {
+				o.Options = append(o.Options, opt)
+			}
+		}
+		if len(o.Options) < 2 {
+			o.Options = nil
+		}
+	case "done":
+		o.Status = proto.Ready
+	case "failed":
+		o.Status, o.Failure = proto.Failed, "agent_gave_up"
+	default:
+		return Outcome{}, false
+	}
+	return o, true
+}
+
+// tail keeps the end of a text.
+type tail struct {
+	max int
+	b   []byte
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append([]byte(nil), t.b[len(t.b)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tail) String() string { return strings.TrimSpace(string(t.b)) }

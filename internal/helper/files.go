@@ -36,17 +36,18 @@ func (h Home) path(parts ...string) string {
 	return filepath.Join(append([]string{string(h)}, parts...)...)
 }
 
-// Config is config.json: the connection, and what the agent may do here. Only this file decides the
+// Config is config.json: the connection, and what agents may do here. Only this file decides the
 // latter; nothing the server sends can change it.
 type Config struct {
 	Server string `json:"server"`
 	Token  string `json:"token"`
-	Claude string `json:"claude"`
 	Path   string `json:"path"` // PATH of the shell that connected: a service starts with a poor one
 
 	PermissionMode string `json:"permissionMode"`
 	OwnMCPServers  bool   `json:"ownMcpServers"`
 	Model          string `json:"model"`
+
+	Agents map[string]AgentConfig `json:"agents,omitempty"`
 }
 
 // LoadConfig answers an empty config with the defaults when there is none yet.

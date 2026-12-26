@@ -38,6 +38,18 @@ type fakeServer struct {
 	proxy    int // the status a proxy answers with in place of the server
 	proxied  map[string]int
 	gotProto map[string]bool
+	agents   []string                     // what the helper said last
+	agent    string                       // the one a claim names
+	find     func(program string) []Found // what is installed; Claude Code alone without it
+}
+
+func (s *fakeServer) found(program string) []Found {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.find != nil {
+		return s.find(program)
+	}
+	return []Found{{Agent: Agents[0], Program: program}}
 }
 
 type fakeRun struct {
@@ -50,6 +62,7 @@ type fakeRun struct {
 	ends     []proto.FinishRequest
 	workdir  string
 	branch   string
+	talk     string
 }
 
 func newFakeServer(t *testing.T, folder string) *fakeServer {
@@ -160,6 +173,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		s.syncs++
 		var in proto.SyncRequest
 		_ = json.Unmarshal(body, &in)
+		s.agents = in.Agents
 		out := proto.SyncAnswer{Claimable: s.working == "" && len(s.queue) > 0, Ended: []string{}}
 		if s.working != "" {
 			out.Working = &s.working
@@ -183,6 +197,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		run := s.runs[s.working]
 		out := proto.ClaimAnswer{Run: run.id, Turn: run.turn, First: run.turn == 1, Messages: run.messages, Brief: "BRIEF", Instructions: "RULES"}
+		out.Agent = s.agent
 		out.Task.Key, out.Link.Folder, out.MCP.URL, out.MCP.Token = run.key, s.folder, s.URL+"/mcp", "run-token"
 		answer("claim", out)
 	case "runs":
@@ -197,7 +212,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			current := s.working == run.id && in.Turn == run.turn
 			if current {
 				if in.Workdir != "" {
-					run.workdir, run.branch = in.Workdir, in.Branch
+					run.workdir, run.branch, run.talk = in.Workdir, in.Branch, in.Conversation
 				}
 				for _, st := range in.Steps {
 					if _, known := run.steps[st.ClientID]; !known {
@@ -242,9 +257,16 @@ echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"
 func startHelper(t *testing.T, h Home, s *fakeServer) (stop func() error) {
 	t.Helper()
 	dir := string(h)
-	c := Config{Server: s.URL, Token: "token", Claude: fakeClaude(t, "DIR='"+dir+"'\n"+scripted), PermissionMode: "auto"}
+	c := Config{Server: s.URL, Token: "token", PermissionMode: "auto"}
+	program := fakeClaude(t, "DIR='"+dir+"'\n"+scripted)
 	p := NewHelper(h, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	p.Every, p.Report, p.Retry, p.Grace = 300*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 300*time.Millisecond
+	p.Find = func(_ context.Context, known []Found, full bool) []Found {
+		if !full {
+			return known
+		}
+		return s.found(program)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- p.Run(ctx) }()
@@ -328,7 +350,7 @@ func TestQuestionAnswerResult(t *testing.T) {
 	if calls := strings.Split(strings.TrimSpace(text(h, "calls")), "\n"); len(calls) != 2 || !strings.HasSuffix(calls[0], "--session-id "+runA) || !strings.HasSuffix(calls[1], "--resume "+runA) {
 		t.Errorf("calls %q", calls)
 	}
-	if left, _ := filepath.Glob(h.path("*", "*.mcp")); len(left) != 0 {
+	if left, _ := filepath.Glob(h.path("*", "*.turn")); len(left) != 0 {
 		t.Errorf("the access of the turn is still on the disk: %v", left)
 	}
 
@@ -474,7 +496,8 @@ case "$*" in
 esac
 echo '{"type":"system","subtype":"init"}'
 `+result(answerDone))
-	p := NewHelper(h, Config{Server: s.URL, Token: "token", Claude: claude, PermissionMode: "auto"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p := NewHelper(h, Config{Server: s.URL, Token: "token", PermissionMode: "auto"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.Find = func(context.Context, []Found, bool) []Found { return s.found(claude) }
 	p.Report, p.Retry = 20*time.Millisecond, 20*time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -537,8 +560,9 @@ func TestRevoked(t *testing.T) {
 	h, repo := newHome(t), newRepo(t)
 	s := newFakeServer(t, repo)
 	next(t, h, `echo $$ > "$DIR/pid"; sleep 60`)
-	c := Config{Server: s.URL, Token: "token", Claude: fakeClaude(t, "DIR='"+string(h)+"'\n"+scripted), PermissionMode: "auto"}
-	p := NewHelper(h, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	program := fakeClaude(t, "DIR='"+string(h)+"'\n"+scripted)
+	p := NewHelper(h, Config{Server: s.URL, Token: "token", PermissionMode: "auto"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.Find = func(context.Context, []Found, bool) []Found { return s.found(program) }
 	p.Every, p.Retry, p.Grace = 200*time.Millisecond, 20*time.Millisecond, 300*time.Millisecond
 	done := make(chan error, 1)
 	go func() { done <- p.Run(context.Background()) }()
@@ -595,5 +619,42 @@ func TestResultIsWrittenFirst(t *testing.T) {
 	}
 	if left := h.outboxes(); len(left) != 1 || left[0].data.Finish == nil || left[0].data.Finish.Message != "Fixed" || left[0].data.Turn != 3 {
 		t.Errorf("%+v", left)
+	}
+}
+
+// TestAnotherAgent (Taskonimo 036): the server hears which agents can work, a run goes to the one it
+// names with a conversation of its own, and an agent that is not there is told so.
+func TestAnotherAgent(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	codex, _ := agentOf("codex")
+	missing := "is not signed in"
+	fake := fakeClaude(t, `[ "$1" = mcp ] && echo "[]" && exit; echo "$@" | tail -c 20 >> '`+h.path("calls")+`'; `+codexTurn)
+	s.agent = "codex"
+	s.find = func(claude string) []Found {
+		return []Found{{Agent: Agents[0], Program: claude}, {Agent: codex, Program: fake, Missing: missing}, {Agent: Agents[len(Agents)-1], Program: "/x", Off: true}}
+	}
+	startHelper(t, h, s)
+	told := func(want string) func() bool {
+		return func() bool { s.mu.Lock(); defer s.mu.Unlock(); return strings.Join(s.agents, " ") == want }
+	}
+	until(t, "Claude Code alone", told("claude"))
+	s.set(func() { missing = "" }) // the person signs in, and the helper notices
+	until(t, "both", told("claude codex"))
+	for range 2 {
+		s.give(runA, "WEB-1")
+		until(t, "a result", func() bool { return s.run(runA).state == "ready" })
+	}
+	if r := s.run(runA); r.talk != "th-1" || r.workdir == "" || h.loadRun(runA).Talk != "th-1" {
+		t.Errorf("%+v, %+v", r, h.loadRun(runA))
+	}
+	if calls := strings.Split(strings.TrimSpace(text(h, "calls")), "\n"); len(calls) != 2 || strings.Contains(calls[0], "resume") || !strings.HasSuffix(calls[1], "resume th-1 -") {
+		t.Errorf("calls %q", calls)
+	}
+	s.set(func() { s.agent = "muse" })
+	s.give(runB, "WEB-2")
+	until(t, "a refusal", func() bool { return s.run(runB).state == "failed" })
+	if e := s.run(runB).ends[0]; e.Failure != "agent_missing" || !strings.HasPrefix(e.FailureDetail, "Muse Code is not installed") {
+		t.Errorf("%+v", e)
 	}
 }

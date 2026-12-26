@@ -16,9 +16,27 @@ type toolInput struct {
 	Path         string `json:"path"`
 	Description  string `json:"description"`
 	URL          string `json:"url"`
+	Code         string `json:"code"` // only searched for the name of a tool of Taskonimo
 }
 
-// describe turns one tool call into a short step, or false for a call that is not worth one.
+func (in toolInput) file() string {
+	for _, p := range []string{in.FilePath, in.NotebookPath, in.Path} {
+		if p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func (in toolInput) host() string {
+	u, err := url.Parse(in.URL)
+	if err != nil {
+		return ""
+	}
+	return short(u.Hostname())
+}
+
+// describe turns one tool call of Claude Code into a short step, or false for a call that is not worth one.
 func describe(root, tool string, in toolInput) (step, detail string, ok bool) {
 	file := in.FilePath
 	if file == "" {
@@ -34,11 +52,7 @@ func describe(root, tool string, in toolInput) (step, detail string, ok bool) {
 	case "Grep", "Glob", "LS", "LSP":
 		return "searched", inside(root, in.Path), true
 	case "WebFetch":
-		u, err := url.Parse(in.URL)
-		if err != nil {
-			return "web", "", true
-		}
-		return "web", short(u.Hostname()), true
+		return "web", in.host(), true
 	case "WebSearch":
 		return "web", "", true
 	case "TodoWrite", "TaskCreate", "TaskUpdate", "EnterPlanMode", "ExitPlanMode":
