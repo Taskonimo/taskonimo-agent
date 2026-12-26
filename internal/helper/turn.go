@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -201,6 +202,13 @@ wait:
 			break wait
 		}
 	}
+	stopped := silent || !over && ctx.Err() != nil // the agent did not end its turn itself
+	known := map[int]int{}
+	look := func() { // for the commands, before they lose their parent
+		if all, err := processes(t.Run); stopped && err == nil { // else endStrays tells
+			maps.Copy(known, strays(all, pid, known, t.Copy.Root))
+		}
+	}
 	if !gone {
 		if over && talk != nil {
 			_ = talk.Close() // the turn is over: a program that listens ends by itself
@@ -211,10 +219,14 @@ wait:
 			}
 		}
 		if !gone {
-			err = endGroup(pid, t.Grace, exited)
+			err = endGroup(pid, t.Grace, exited, look)
 		}
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL) // whatever the agent left running
+	var left error
+	if stopped {
+		left = endStrays(t.Run, t.Copy.Root, known, t.Grace)
+	}
 	if !over {
 		s = <-read
 	}
@@ -224,6 +236,9 @@ wait:
 	o := s.outcome(t.Agent, err, silent, t.Silence)
 	o.Log = stderr.String()
 	o.NoConversation = t.Conversation != "" && !s.opened && (s.lost || t.Agent.lost(o.Log+" "+s.said))
+	if left != nil {
+		o.Log = strings.TrimSpace(o.Log + "\n" + left.Error())
+	}
 	o.Exists = t.Conversation == "" && !s.opened && (s.exists || strings.Contains(o.Log, "already in use"))
 	return o
 }
@@ -258,32 +273,41 @@ func lines[T any](in *bufio.Reader, f func(line T, raw []byte) (enough bool)) {
 	}
 }
 
-// endGroup asks the agent and its children to end, and ends them when they do not.
-func endGroup(pid int, grace time.Duration, exited <-chan error) error {
+// endGroup asks the agent and its children to end, and ends them when they do not. look is called before
+// each of the two.
+func endGroup(pid int, grace time.Duration, exited <-chan error, look func()) error {
+	look()
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	select {
 	case err := <-exited:
 		return err
 	case <-time.After(grace):
 	}
+	look()
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	return <-exited
 }
 
-// EndLeftover ends an agent that outlived a helper which was killed. The process is taken for the
-// agent of this run only if its command line or its environment names the run.
-func EndLeftover(pid int, run string) {
-	if pid <= 1 || !names(pid, run) {
-		return
-	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	for range 50 {
-		if syscall.Kill(pid, 0) != nil {
-			break
+// EndLeftover ends an agent that outlived a helper which was killed, and the commands of its run that
+// work in root, the copy of the task. The process is taken for the agent of this run only if its command
+// line or its environment names the run.
+func EndLeftover(pid int, run, root string, grace time.Duration) error {
+	known := map[int]int{}
+	if pid > 1 && names(pid, run) {
+		look := func() {
+			if all, err := processes(run); err == nil {
+				maps.Copy(known, strays(all, pid, known, root))
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		look()
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		for began := time.Now(); time.Since(began) < grace && syscall.Kill(pid, 0) == nil; {
+			time.Sleep(100 * time.Millisecond)
+		}
+		look()
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	return endStrays(run, root, known, grace)
 }
 
 func names(pid int, run string) bool {
@@ -294,8 +318,8 @@ func names(pid int, run string) bool {
 	} else if env, err := os.ReadFile(filepath.Join("/proc", id, "environ")); err == nil && strings.Contains(string(env), runMark+"="+run) {
 		return true
 	}
-	out, err := exec.Command("ps", args...).Output()
-	return err == nil && strings.Contains(string(out), run)
+	out, err := listing("ps", args...)
+	return err == nil && strings.Contains(out, run)
 }
 
 var (

@@ -81,7 +81,9 @@ func (h *Helper) Run(ctx context.Context) error {
 	h.looks = make(chan struct{}, 1)
 	for _, run := range h.Home.knownRuns() {
 		if s := h.Home.loadRun(run); s.PID != 0 {
-			EndLeftover(s.PID, run)
+			if err := EndLeftover(s.PID, run, s.Copy.Root, h.Grace); err != nil {
+				h.Log.Warn("what an earlier agent left running", "error", err)
+			}
 			s.PID = 0
 			_ = h.Home.saveRun(s)
 		}
