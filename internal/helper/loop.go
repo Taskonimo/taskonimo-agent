@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,7 +26,14 @@ type Helper struct {
 	Retry   time.Duration // the first pause after a failure
 	Silence time.Duration // see Turn
 	Grace   time.Duration
+	Rescan  time.Duration // between full checks of the agents
 
+	// Find looks for the agents of this computer. When not full, and nothing was installed, removed or
+	// switched since, it answers what is known.
+	Find func(ctx context.Context, known []Found, full bool) []Found
+
+	agents   []Found
+	scanned  time.Time
 	looks    chan struct{}
 	job      *job
 	boxes    []*outbox // of earlier turns
@@ -33,10 +42,22 @@ type Helper struct {
 
 // NewHelper has the times used outside tests.
 func NewHelper(home Home, c Config, log *slog.Logger) *Helper {
-	return &Helper{
+	h := &Helper{
 		Home: home, Config: c, Client: NewClient(c.Server, c.Token), Log: log,
 		Every: 2 * time.Minute, Report: 2 * time.Second, Retry: 2 * time.Second, Silence: 30 * time.Minute, Grace: 5 * time.Second,
+		Rescan: 10 * time.Minute,
 	}
+	h.Find = func(ctx context.Context, known []Found, full bool) []Found {
+		c := h.Config
+		if now, err := home.LoadConfig(); err == nil {
+			c.Agents = now.Agents // the person may switch one while the helper works
+		}
+		if !full && same(known, installed(c)) {
+			return known
+		}
+		return Scan(ctx, c)
+	}
+	return h
 }
 
 // job is the turn the agent works on now.
@@ -66,6 +87,9 @@ func (h *Helper) Run(ctx context.Context) error {
 		}
 	}
 	h.boxes = h.Home.outboxes()
+	h.found(h.Find(ctx, nil, true))
+	h.scanned = time.Now()
+	var scan chan []Found
 
 	listening, stop := context.WithCancel(ctx)
 	defer stop()
@@ -84,6 +108,19 @@ func (h *Helper) Run(ctx context.Context) error {
 			return nil
 		case <-every.C:
 			h.look()
+			if scan == nil {
+				full := time.Since(h.scanned) >= h.Rescan || slices.ContainsFunc(h.agents, func(f Found) bool { return f.Missing != "" })
+				if full {
+					h.scanned = time.Now()
+				}
+				scan = make(chan []Found, 1)
+				go func(known []Found, done chan<- []Found) { done <- h.Find(ctx, known, full) }(h.agents, scan)
+			}
+		case all := <-scan:
+			scan = nil
+			if ctx.Err() == nil && h.found(all) {
+				h.look()
+			}
 		case <-h.looks:
 			err := h.step(ctx)
 			if errors.Is(err, ErrRevoked) {
@@ -99,6 +136,18 @@ func (h *Helper) Run(ctx context.Context) error {
 			h.look()
 		}
 	}
+}
+
+// found takes what a look for agents found and tells whether the server has to know.
+func (h *Helper) found(all []Found) bool {
+	before := ready(h.agents)
+	h.agents = all
+	now := ready(all)
+	if slices.Equal(before, now) {
+		return false
+	}
+	h.Log.Info("agents", "ready", strings.Join(now, " "))
+	return true
 }
 
 // next plans another try after a failure.
@@ -152,7 +201,7 @@ func (h *Helper) step(ctx context.Context) error {
 		}
 		h.boxes = h.boxes[1:]
 	}
-	s, err := h.Client.Sync(ctx, h.Home.knownRuns())
+	s, err := h.Client.Sync(ctx, h.Home.knownRuns(), ready(h.agents))
 	if err != nil {
 		return err
 	}
@@ -196,6 +245,7 @@ func (h *Helper) forget(ctx context.Context, run string) {
 	}
 	_ = os.Remove(h.Home.runFile(run))
 	_ = os.Remove(h.Home.outboxFile(run))
+	_ = os.RemoveAll(h.Home.path("runs", run+".turn"))
 }
 
 func (h *Helper) start(ctx context.Context, c proto.ClaimAnswer) {
@@ -203,6 +253,7 @@ func (h *Helper) start(ctx context.Context, c proto.ClaimAnswer) {
 	ctx, cancel := context.WithCancel(ctx)
 	j := &job{run: c.Run, turn: c.Turn, box: h.Home.newOutbox(c.Run, c.Turn), cancel: cancel, done: make(chan Outcome, 1)}
 	h.job = j
+	agents := h.agents
 	go func() {
 		reported := make(chan struct{})
 		stop := make(chan struct{})
@@ -210,7 +261,7 @@ func (h *Helper) start(ctx context.Context, c proto.ClaimAnswer) {
 			defer close(reported)
 			h.report(ctx, j, stop)
 		}()
-		o := h.work(ctx, j, c)
+		o := h.work(ctx, j, c, agents)
 		close(stop)
 		<-reported
 		j.done <- o
@@ -245,7 +296,20 @@ func (h *Helper) report(ctx context.Context, j *job, stop <-chan struct{}) {
 }
 
 // work does one turn.
-func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer) Outcome {
+func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents []Found) Outcome {
+	code := c.Agent
+	if code == "" {
+		code = "claude"
+	}
+	i := slices.IndexFunc(agents, func(f Found) bool { return f.Code == code && !f.Off })
+	if i < 0 {
+		name := code
+		if a, ok := agentOf(code); ok {
+			name = a.Name
+		}
+		return Outcome{Status: proto.Failed, Failure: "agent_missing", Detail: cut(name+" is not installed on this computer or is switched off here.", proto.MaxFailure)}
+	}
+	agent := agents[i]
 	s := h.Home.loadRun(c.Run)
 	s.Key = c.Task.Key
 	project, _, _ := strings.Cut(c.Task.Key, "-")
@@ -265,23 +329,38 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer) Outcome 
 	}
 	save()
 
-	mcp, err := h.Home.mcpFile(c.Run, c.MCP.URL, c.MCP.Token)
-	defer func() { _ = os.Remove(mcp) }()
+	access := MCP{URL: c.MCP.URL, Token: c.MCP.Token}
+	access.Dir, err = h.Home.turnFolder(c.Run)
+	defer func() { _ = os.RemoveAll(access.Dir) }()
+	if err == nil {
+		access.File, err = mcpFile(access.Dir, c.MCP.URL, c.MCP.Token)
+	}
 	if err != nil {
 		return Outcome{Status: proto.Failed, Failure: "agent_error", Detail: err.Error()}
 	}
 	defer func() { s.PID = 0; save() }()
 	var o Outcome
 	for range 2 {
+		talk := ""
+		if s.Opened {
+			if talk = s.Talk; talk == "" {
+				talk = c.Run
+			}
+		}
 		o = Turn{
-			Claude: h.Config.Claude, Path: h.Config.Path, Copy: place, Run: c.Run, Resume: s.Opened,
-			Prompt: prompt(c, s), Instructions: c.Instructions, MCPConfig: mcp, Config: h.Config, Silence: h.Silence, Grace: h.Grace,
+			Agent: agent.Agent, Program: agent.Program, Path: h.Config.Path, Copy: place, Run: c.Run, Conversation: talk,
+			Prompt: prompt(c, s), Instructions: c.Instructions, MCP: access, Config: h.Config, Silence: h.Silence, Grace: h.Grace,
 			OnStart: func(pid int) { s.PID = pid; save() },
-			OnOpened: func() {
-				s.Opened, s.Turn = true, c.Turn
+			OnOpened: func(conversation string) {
+				if conversation == c.Run {
+					conversation = ""
+				}
+				s.Opened, s.Turn, s.Talk = true, c.Turn, conversation
 				save()
 				// Only now: with a folder Taskonimo offers "Open in terminal", which needs the conversation.
-				j.box.place(place.Work, place.Branch)
+				if conversation == "" || conversationID.MatchString(conversation) {
+					j.box.place(place.Work, place.Branch, conversation)
+				}
 			},
 			OnStep: j.box.step,
 		}.Do(ctx)
@@ -289,7 +368,7 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer) Outcome 
 		if !o.NoConversation && !o.Exists {
 			break
 		}
-		s.Opened = o.Exists
+		s.Opened, s.Talk = o.Exists, ""
 	}
 	if o.Failure != "" {
 		h.Log.Warn("the turn failed", "task", c.Task.Key, "why", o.Failure, "stderr", o.Log)
@@ -297,6 +376,9 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer) Outcome 
 	o.Log = ""
 	return o
 }
+
+// conversationID is what Taskonimo puts into the command of "Open in terminal".
+var conversationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$`)
 
 // finished reports the end of a turn.
 func (h *Helper) finished(o Outcome) {

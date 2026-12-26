@@ -41,6 +41,27 @@ subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "c
 end(status="done", message="The colour is " + prompt.strip(), pull_request_url="https://github.com/acme/shop/pull/7")
 '''
 
+# What stands in for Codex: another program with ids of its own for its conversations.
+CODEX = r'''#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["exec", "--help"]:
+    print("--approve-for-me --output-schema --json"); sys.exit()
+if args == ["login", "status"]:
+    sys.exit()
+if args[:2] == ["mcp", "list"]:
+    print("[]"); sys.exit()
+prompt, resume = sys.stdin.read(), "resume" in args
+if resume and args[-3:] != ["resume", "codex-talk-1", "-"]:
+    print("no rollout found", file=sys.stderr); sys.exit(1)
+def say(**line): print(json.dumps(line), flush=True)
+say(type="thread.started", thread_id="codex-talk-1")
+say(type="item.started", item={"type": "command_execution", "command": "cat secret"})
+answer = {"status": "done", "message": "Codex took " + prompt} if resume else {"status": "needs_input", "message": "Which size?", "options": ["S", "L"]}
+say(type="item.completed", item={"type": "agent_message", "text": json.dumps(answer)})
+say(type="turn.completed")
+'''
+
 
 class Person:
     def __init__(self):
@@ -96,6 +117,7 @@ def alive(pid):
 for d in (BIN, REPO):
     d.mkdir()
 (BIN / "claude").write_text(CLAUDE)
+(BIN / "codex").write_text(CODEX)
 # No service manager: the helper of this test must not become a service of whoever runs it.
 for name in ("systemctl", "launchctl", "loginctl", "xdg-open", "open"):
     (BIN / name).write_text("#!/bin/sh\nexit 1\n")
@@ -128,10 +150,10 @@ def start():
     return subprocess.Popen([AGENT, "run"], env=ENV, start_new_session=True)
 
 
-def give(title):
+def give(title, agent="claude"):  # said each time: Taskonimo remembers the last one
     task = me("POST", f"/api/organizations/{org}/projects/{project}/tasks", {"title": title})
     path = f"/api/organizations/{org}/tasks/{task['id']}/agent"
-    run = me("POST", path + "/runs", {"computerId": None})["id"]
+    run = me("POST", path + "/runs", {"computerId": None, "agent": agent})["id"]
     return run, lambda: me("GET", path)["runs"][0]
 
 
@@ -167,6 +189,16 @@ try:
     act(run, "close")
     until("the copy is removed after Done", lambda: os.path.exists(copy), False)
 
+    run, now = give("Choose a size", "codex")
+    until("another agent asks", lambda: now()["state"], "waiting")
+    check("it is the chosen one", (now()["agent"], messages(run)[-1]["text"]), ("codex", "Which size?"))
+    act(run, "messages", {"clientId": "a1a1a1a1-0000-4000-8000-000000000002", "text": "L"})
+    until("its own conversation goes on", lambda: now()["state"], "ready")
+    check("with the answer", messages(run)[-1]["text"], "Codex took L")
+    command = act(run, "terminal")["command"]
+    check("the terminal opens that conversation", command.endswith("codex resume codex-talk-1"), True)
+    act(run, "close")
+
     run, now = give("SLOW build")
     until("a long turn works", lambda: len(talk(run)), 1)
     until("its step is seen", lambda: len(messages(run)), 1)
@@ -200,7 +232,7 @@ try:
     check("the run says why", (now()["state"], now()["private"]["failure"]), ("stopped", "computer_disconnected"))
     check("the access is forgotten here", json.loads((HOME / "config.json").read_text()).get("token", ""), "")
     log = (HOME / "agent.log").read_text()
-    check("the log has no conversation", [w for w in ("Which colour", "Blue", "SLOW") if w in log], [])
+    check("the log has no conversation", [w for w in ("Which colour", "Blue", "SLOW", "Which size", "secret") if w in log], [])
 finally:
     if helper.poll() is None:
         helper.terminate()

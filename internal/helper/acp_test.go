@@ -1,0 +1,229 @@
+package helper
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
+)
+
+// TestMain lets the test program stand in for an agent that speaks ACP.
+func TestMain(m *testing.M) {
+	if os.Getenv("FAKE_ACP") != "" {
+		fakeACP(strings.Fields(os.Getenv("FAKE_ACP")))
+		return
+	}
+	os.Exit(m.Run())
+}
+
+const acpAnswer = `{"status":"needs_input","message":"Which {one}?","options":["a","b"]}`
+
+// fakeACP answers as an agent does; traits change what it does. What it reads goes to the file "log".
+func fakeACP(traits []string) {
+	is := func(trait string) bool { return slices.Contains(traits, trait) }
+	log, _ := os.OpenFile("log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(nil, 1<<20)
+	send := func(v string, args ...any) { fmt.Printf(`{"jsonrpc":"2.0",`+v+"}\n", args...) }
+	update := func(v string) {
+		send(`"method":"session/update","params":{"sessionId":"ses_1","update":{%s}}`, v)
+	}
+	say := func(id, text string) {
+		raw, _ := json.Marshal(text)
+		update(`"sessionUpdate":"agent_message_chunk","messageId":"` + id + `","content":{"type":"text","text":` + string(raw) + `}`)
+	}
+	ask := func(tool string) {
+		send(`"id":"q","method":"session/request_permission","params":{"sessionId":"ses_1","toolCall":{%s},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}`, tool)
+		in.Scan()
+		_, _ = fmt.Fprintln(log, in.Text())
+	}
+	for in.Scan() {
+		_, _ = fmt.Fprintln(log, in.Text())
+		var m struct {
+			ID     int    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(in.Bytes(), &m)
+		answer := func(v string) { send(`"id":%d,"result":%s`, m.ID, v) }
+		switch m.Method {
+		case "initialize":
+			fmt.Println("a line that is no JSON")
+			answer(fmt.Sprintf(`{"protocolVersion":1,"agentCapabilities":{"loadSession":%v,"mcpCapabilities":{"http":%v},"sessionCapabilities":{%s}}}`,
+				is("load"), !is("nohttp"), map[bool]string{false: `"resume":{}`}[is("load")]))
+		case "session/new", "session/resume", "session/load":
+			switch {
+			case is("signedout"):
+				send(`"id":%d,"error":{"code":-32000,"message":"Authentication required"}`, m.ID)
+				continue
+			case is("lost") && m.Method != "session/new":
+				send(`"id":%d,"error":{"code":-32002,"message":"Session not found"}`, m.ID)
+				continue
+			case m.Method == "session/load":
+				say("old", `{"status":"done","message":"the past"}`)
+				update(`"sessionUpdate":"tool_call","toolCallId":"old","kind":"execute","status":"completed"`)
+			}
+			answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}}`)
+		case "session/set_mode":
+			answer(`{}`)
+		case "session/prompt":
+			switch {
+			case is("limited"):
+				send(`"id":%d,"error":{"code":-32603,"message":"Internal error","data":{"details":"You have hit your usage limit"}}`, m.ID)
+				continue
+			case is("silent"):
+				continue
+			case is("refuses"):
+				answer(`{"stopReason":"refusal"}`)
+				continue
+			case is("prose"):
+				say("1", "First.")
+				say("2", "I am not sure ")
+				say("2", "what to do.")
+				answer(`{"stopReason":"end_turn"}`)
+				continue
+			}
+			dir, _ := os.Getwd()
+			update(`"sessionUpdate":"plan","entries":[]`)
+			update(`"sessionUpdate":"tool_call","toolCallId":"1","title":"Read SECRET","kind":"read","status":"pending"`)
+			update(`"sessionUpdate":"tool_call_update","toolCallId":"1","status":"in_progress","locations":[{"path":"` + dir + `/src/a.go"}]`)
+			update(`"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed"`)
+			update(`"sessionUpdate":"tool_call","toolCallId":"2","title":"cat SECRET","kind":"execute","status":"in_progress","rawInput":{"command":"cat SECRET"}`)
+			update(`"sessionUpdate":"tool_call","toolCallId":"3","title":"x","kind":"other","status":"completed","rawInput":{"code":"await taskonimo.get_task({key: 'SECRET'})"}`)
+			update(`"sessionUpdate":"tool_call","toolCallId":"4","title":"mcp__taskonimo__add_comment","kind":"other","status":"completed"`)
+			update(`"sessionUpdate":"something_new"`)
+			send(`"id":77,"method":"fs/read_text_file","params":{"path":"/etc/passwd"}`)
+			in.Scan()
+			_, _ = fmt.Fprintln(log, in.Text())
+			ask(`"toolCallId":"2"`)
+			ask(`"toolCallId":"5","kind":"edit","locations":[{"path":"` + dir + `/new/file"}]`)
+			ask(`"toolCallId":"6","kind":"edit","locations":[{"path":"` + dir + `/a"},{"path":"/etc/passwd"}]`)
+			ask(`"toolCallId":"7","kind":"other","name":"mcp__taskonimo__get_task","title":"rm -rf"`)
+			say("9", "Let me ask {this}.\n```json\n")
+			say("9", acpAnswer+"\n```")
+			answer(`{"stopReason":"end_turn"}`)
+		}
+	}
+	_, _ = fmt.Fprintln(log, "END") // the input was closed
+}
+
+func acpTurn(t *testing.T, d acp, traits string) (turn Turn, steps *[]string, opened *string) {
+	t.Helper()
+	turn = turnOf(t, "FAKE_ACP='acp "+traits+"' exec '"+os.Args[0]+"'")
+	turn.Agent = Agent{Code: "fake", Name: "Fake", driver: d}
+	turn.MCP = MCP{URL: "https://x.example/mcp", Token: "tkm_run_x"}
+	steps, opened = new([]string), new(string)
+	turn.OnStep = func(step, detail string) { *steps = append(*steps, step+" "+detail) }
+	turn.OnOpened = func(id string) { *opened += id }
+	return turn, steps, opened
+}
+
+// TestACP is a whole turn: the rules and the access reach the agent, its steps carry no command, only
+// harmless questions are allowed, and the answer is found behind other words.
+func TestACP(t *testing.T) {
+	turn, steps, opened := acpTurn(t, acp{mode: "auto"}, "")
+	turn.Grace = 5 * time.Second
+	began := time.Now()
+	o := turn.Do(context.Background())
+	if o.Status != proto.Waiting || o.Message != "Which {one}?" || len(o.Options) != 2 || *opened != "ses_1" {
+		t.Errorf("%+v, opened %q", o, *opened)
+	}
+	if want := "planned |read src/a.go|ran |taskonimo get task|taskonimo add comment"; strings.Join(*steps, "|") != want {
+		t.Errorf("steps %q\nwant  %q", strings.Join(*steps, "|"), want)
+	}
+	log := sh(t, turn.Copy.Work, "cat log")
+	for _, want := range []string{`"method":"session/new"`, `"mode":`, `"Bearer tkm_run_x"`, `Be good`, `Hello`, "# How to end your turn", `"id":77`, "-32601"} {
+		if (want == `"mode":`) == strings.Contains(log, want) {
+			t.Errorf("%s in the log is wrong:\n%s", want, log)
+		}
+	}
+	if !strings.Contains(log, `"modeId":"auto"`) {
+		t.Error("the mode is not set")
+	}
+	var answers []string
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, `"id":"q"`) {
+			answers = append(answers, map[bool]string{true: "yes", false: "no"}[strings.Contains(l, `"optionId":"yes"`)])
+		}
+	}
+	if got := strings.Join(answers, " "); got != "no yes no yes" {
+		t.Errorf("a command, a file here, a file elsewhere, Taskonimo: %s", got)
+	}
+	// It is told that the turn is over and ends by itself.
+	if !strings.HasSuffix(strings.TrimSpace(log), "END") || time.Since(began) > 4*time.Second {
+		t.Errorf("not ended by closing its input, %v", time.Since(began))
+	}
+}
+
+func TestACPAllowsAll(t *testing.T) {
+	turn, _, _ := acpTurn(t, acp{allow: true}, "")
+	turn.Do(context.Background())
+	if log := sh(t, turn.Copy.Work, "cat log"); strings.Count(log, `"optionId":"yes"`) != 4 {
+		t.Errorf("an agent that was allowed everything is refused something:\n%s", log)
+	}
+}
+
+func TestACPGoesOn(t *testing.T) {
+	for traits, method := range map[string]string{"": "session/resume", "load": "session/load"} {
+		turn, steps, opened := acpTurn(t, acp{}, traits)
+		turn.Conversation = "ses_1"
+		o := turn.Do(context.Background())
+		if o.Message != "Which {one}?" || *opened != "ses_1" || len(*steps) != 5 {
+			t.Errorf("%q: %+v, opened %q, steps %q", traits, o, *opened, *steps)
+		}
+		if log := sh(t, turn.Copy.Work, "cat log"); !strings.Contains(log, method) || strings.Contains(log, "session/new") {
+			t.Errorf("%q: %s", traits, log)
+		}
+	}
+	turn, _, _ := acpTurn(t, acp{}, "lost")
+	turn.Conversation = "ses_1"
+	if o := turn.Do(context.Background()); !o.NoConversation {
+		t.Errorf("a lost conversation: %+v", o)
+	}
+}
+
+func TestACPOutcomes(t *testing.T) {
+	for traits, want := range map[string]Outcome{
+		"signedout": {Status: "failed", Failure: "not_signed_in", Detail: "Fake is not signed in on this computer."},
+		"limited":   {Status: "failed", Failure: "usage_limit", Detail: "Internal error You have hit your usage limit"},
+		"nohttp":    {Status: "failed", Failure: "agent_error", Detail: "This version of Fake cannot use the tools of Taskonimo. Update it."},
+		"refuses":   {Status: "failed", Failure: "agent_error", Detail: "Fake ended its turn early: refusal"},
+		"prose":     {Status: "waiting", Message: "I am not sure what to do."},
+		"silent":    {Status: "failed", Failure: "agent_silent", Detail: "The agent said nothing for 0 minutes."},
+	} {
+		t.Run(traits, func(t *testing.T) {
+			t.Parallel()
+			turn, _, _ := acpTurn(t, acp{}, traits)
+			if traits == "silent" {
+				turn.Silence = time.Second
+			}
+			o := turn.Do(context.Background())
+			o.Log = ""
+			if fmt.Sprint(o) != fmt.Sprint(want) {
+				t.Errorf("%+v\nwant %+v", o, want)
+			}
+		})
+	}
+}
+
+// TestWithin: links are followed, and Git's own files are not written.
+func TestWithin(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	sh(t, root, "mkdir -p src .git; ln -s '"+other+"' out; ln -s /nowhere/x gone; touch src/a")
+	for path, want := range map[string][2]bool{ // may be written, may be read
+		"src/a": {true, true}, "src/new/b": {true, true}, filepath.Join(root, "src/a"): {true, true}, root: {true, true},
+		"../x": {}, "/etc/passwd": {}, "out/x": {}, "gone": {}, "": {}, "src/../../x": {}, filepath.Join(other, "x"): {},
+		".git/hooks/pre-commit": {false, true}, ".GIT/config": {false, true}, "sub/.git": {false, true},
+	} {
+		if got := [2]bool{within(root, path, false), within(root, path, true)}; got != want {
+			t.Errorf("%s: %v, want %v", path, got, want)
+		}
+	}
+}

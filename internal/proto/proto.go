@@ -44,6 +44,7 @@ type PollAnswer struct {
 type SyncRequest struct {
 	HelperVersion string   `json:"helperVersion"`
 	Known         []string `json:"known"`
+	Agents        []string `json:"agents"` // codes of the agents that can work here; never null: that means Claude Code
 }
 
 type SyncAnswer struct {
@@ -71,6 +72,7 @@ type ClaimAnswer struct {
 	Run   string `json:"run"`
 	Turn  int    `json:"turn"`
 	First bool   `json:"first"`
+	Agent string `json:"agent"` // absent from an older server: Claude Code
 	Task  struct {
 		Key   string `json:"key"`
 		Title string `json:"title"`
@@ -95,10 +97,11 @@ type Step struct {
 }
 
 type ProgressRequest struct {
-	Turn    int    `json:"turn"`
-	Workdir string `json:"workdir,omitempty"`
-	Branch  string `json:"branch,omitempty"`
-	Steps   []Step `json:"steps"`
+	Turn         int    `json:"turn"`
+	Workdir      string `json:"workdir,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	Conversation string `json:"conversation,omitempty"` // the agent's own id, where it is not the run's
+	Steps        []Step `json:"steps"`
 }
 
 type ProgressAnswer struct {

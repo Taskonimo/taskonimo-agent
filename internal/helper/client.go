@@ -141,11 +141,14 @@ func (c *Client) Poll(ctx context.Context, deviceCode string) (out proto.PollAns
 	return out, err
 }
 
-func (c *Client) Sync(ctx context.Context, known []string) (out proto.SyncAnswer, err error) {
+func (c *Client) Sync(ctx context.Context, known, agents []string) (out proto.SyncAnswer, err error) {
 	if known == nil {
 		known = []string{}
 	}
-	_, err = c.call(ctx, "/agent/v1/sync", proto.SyncRequest{HelperVersion: Version, Known: known}, &out)
+	if agents == nil {
+		agents = []string{}
+	}
+	_, err = c.call(ctx, "/agent/v1/sync", proto.SyncRequest{HelperVersion: Version, Known: known, Agents: agents}, &out)
 	return out, err
 }
 

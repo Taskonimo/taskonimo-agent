@@ -34,6 +34,7 @@ type outboxData struct {
 	Turn    int                  `json:"turn"`
 	Workdir string               `json:"workdir,omitempty"`
 	Branch  string               `json:"branch,omitempty"`
+	Talk    string               `json:"conversation,omitempty"`
 	Steps   []proto.Step         `json:"steps"`
 	Finish  *proto.FinishRequest `json:"finish,omitempty"`
 	Plain   bool                 `json:"plain,omitempty"` // Finish already is the plain replacement
@@ -60,10 +61,10 @@ func (h Home) outboxes() []*outbox {
 	return out
 }
 
-func (b *outbox) place(workdir, branch string) {
+func (b *outbox) place(workdir, branch, conversation string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.data.Workdir, b.data.Branch = workdir, branch
+	b.data.Workdir, b.data.Branch, b.data.Talk = workdir, branch, conversation
 }
 
 // step adds a step; one equal to the step before it is the same step.
@@ -122,7 +123,7 @@ func (b *outbox) deliver(ctx context.Context, c *Client) error {
 		switch {
 		case len(d.Steps) > 0 || d.Workdir != "":
 			batch := d.Steps[:min(len(d.Steps), proto.MaxSteps)]
-			answer, err := c.Progress(ctx, d.Run, proto.ProgressRequest{Turn: d.Turn, Workdir: d.Workdir, Branch: d.Branch, Steps: batch})
+			answer, err := c.Progress(ctx, d.Run, proto.ProgressRequest{Turn: d.Turn, Workdir: d.Workdir, Branch: d.Branch, Conversation: d.Talk, Steps: batch})
 			if over(err) || (err == nil && !answer.Current) {
 				b.drop()
 				return errOver
@@ -178,7 +179,7 @@ func (b *outbox) sent(batch []proto.Step, workdir string) {
 	}
 	b.data.Steps = rest
 	if b.data.Workdir == workdir {
-		b.data.Workdir, b.data.Branch = "", ""
+		b.data.Workdir, b.data.Branch, b.data.Talk = "", "", ""
 	}
 }
 
@@ -192,9 +193,10 @@ type runState struct {
 	Run    string `json:"run"`
 	Key    string `json:"key"`
 	Copy   Copy   `json:"copy"`
-	Opened bool   `json:"opened"` // the agent's conversation exists
-	Turn   int    `json:"turn"`   // the last turn whose prompt the agent received
-	PID    int    `json:"pid"`    // the working agent, 0 when there is none
+	Opened bool   `json:"opened"`                 // the agent's conversation exists
+	Talk   string `json:"conversation,omitempty"` // its id, where the agent chose it
+	Turn   int    `json:"turn"`                   // the last turn whose prompt the agent received
+	PID    int    `json:"pid"`                    // the working agent, 0 when there is none
 }
 
 func (h Home) runFile(run string) string { return h.path("runs", run+".json") }
@@ -219,9 +221,15 @@ func (h Home) knownRuns() []string {
 	return known
 }
 
+// turnFolder is for files of one turn that hold its access; it is removed with the turn.
+func (h Home) turnFolder(run string) (string, error) {
+	path := h.path("runs", run+".turn")
+	return path, os.MkdirAll(path, 0o700)
+}
+
 // mcpFile writes the agent's access to Taskonimo for one turn.
-func (h Home) mcpFile(run, url, token string) (string, error) {
-	path := h.path("runs", run+".mcp")
+func mcpFile(dir, url, token string) (string, error) {
+	path := filepath.Join(dir, "mcp.json")
 	return path, writeJSON(path, map[string]any{"mcpServers": map[string]any{"taskonimo": map[string]any{
 		"type": "http", "url": url, "headers": map[string]string{"Authorization": "Bearer " + token},
 	}}})

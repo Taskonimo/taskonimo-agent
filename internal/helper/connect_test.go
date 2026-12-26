@@ -81,7 +81,7 @@ func connect(t *testing.T, h Home, folder, server string) (out string, started b
 
 func withClaude(t *testing.T, script string) {
 	t.Helper()
-	t.Setenv("PATH", filepath.Dir(fakeClaude(t, script))+":"+os.Getenv("PATH"))
+	program(t, onlyAgents(t), "claude", script)
 }
 
 func TestConnect(t *testing.T) {
@@ -110,7 +110,7 @@ func TestConnect(t *testing.T) {
 		t.Error("the person's Claude account was sent")
 	}
 	c, err := h.LoadConfig()
-	if err != nil || c.Token != "new-token" || c.Server != s.URL || c.PermissionMode != "auto" || c.OwnMCPServers || !strings.HasSuffix(c.Claude, "/claude") || c.Path == "" {
+	if err != nil || c.Token != "new-token" || c.Server != s.URL || c.PermissionMode != "auto" || c.OwnMCPServers || c.Path == "" {
 		t.Errorf("%+v, %v", c, err)
 	}
 	for path, want := range map[string]os.FileMode{h.path("config.json"): 0o600, string(h): 0o700 | os.ModeDir} {
@@ -197,10 +197,11 @@ func TestStatusAndDisconnect(t *testing.T) {
 	s := newConnectServer(t, "approved")
 	var b bytes.Buffer
 	setup := Setup{Home: h, Out: &b, Program: "/bin/helper"}
+	withClaude(t, goodClaude)
 	if err := setup.Status(context.Background()); !errors.Is(err, ErrTold) || !strings.Contains(b.String(), "not connected") {
 		t.Errorf("%v %s", err, b.String())
 	}
-	if err := h.SaveConfig(Config{Server: s.URL, Token: "token", PermissionMode: "plan"}); err != nil {
+	if err := h.SaveConfig(Config{Server: s.URL, Token: "token", PermissionMode: "plan", Path: os.Getenv("PATH")}); err != nil {
 		t.Fatal(err)
 	}
 	b.Reset()
@@ -254,7 +255,7 @@ func TestTokenStaysWithItsServer(t *testing.T) {
 	}))
 	defer s.Close()
 	c := NewClient(s.URL, "token")
-	if _, err := c.Sync(context.Background(), nil); err == nil {
+	if _, err := c.Sync(context.Background(), nil, nil); err == nil {
 		t.Error("a redirect is no answer")
 	}
 	c.Silence = 100 * time.Millisecond
@@ -293,5 +294,50 @@ func TestServiceFiles(t *testing.T) {
 	}
 	if out, err := exec.Command("systemd-analyze", "--user", "verify", file).CombinedOutput(); err != nil || bytes.Contains(out, []byte(unitName)) {
 		t.Errorf("%v: %s", err, out)
+	}
+}
+
+// TestConnectWithOtherAgents: any one agent is enough, one with a risk waits for the person's word,
+// and without any the person learns which there are.
+func TestConnectWithOtherAgents(t *testing.T) {
+	dir, h, repo := onlyAgents(t), newHome(t), newRepo(t)
+	s := newConnectServer(t, "approved")
+	out, _, _, err := connect(t, h, repo, s.URL)
+	if !errors.Is(err, ErrTold) || !strings.Contains(out, "Codex — https://") || !strings.Contains(out, "Pi — https://") {
+		t.Errorf("no agent: %v %s", err, out)
+	}
+	program(t, dir, "opencode", "exit 1")
+	out, _, _, err = connect(t, h, repo, s.URL)
+	if !errors.Is(err, ErrTold) || !strings.Contains(out, "without asking") || !strings.Contains(out, " enable opencode") || len(s.asked) != 0 {
+		t.Errorf("OpenCode alone: %v %s", err, out)
+	}
+	var b bytes.Buffer
+	setup := Setup{Home: h, Out: &b}
+	if err := setup.Switch("opencode", true); err != nil || !strings.Contains(b.String(), "without asking") {
+		t.Errorf("enable: %v %s", err, b.String())
+	}
+	if out, started, _, err := connect(t, h, repo, s.URL); err != nil || !started || !strings.Contains(out, "AI agents of this computer: OpenCode") || !strings.Contains(s.bodies, `"agents":["opencode"]`) {
+		t.Errorf("OpenCode is switched on: %v %s\n%s", err, out, s.bodies)
+	}
+	if err := setup.Switch("opencode", false); err != nil {
+		t.Error(err)
+	}
+	if c, _ := h.LoadConfig(); c.Token != "new-token" || c.allowed(Agents[2]) {
+		t.Errorf("disable: %+v", c)
+	}
+	// The command that is printed works also where the program is not in the PATH.
+	home, _ := os.UserHomeDir()
+	for file, want := range map[string]string{"": "taskonimo-agent", home + "/.taskonimo/bin/x": "~/.taskonimo/bin/x", "/a b/it's": `'/a b/it'\''s'`} {
+		if got := (Setup{Program: file}).command(); got != want {
+			t.Errorf("command of %q: %s", file, got)
+		}
+	}
+	program(t, dir, "taskonimo-agent", "")
+	if got := (Setup{Program: "/x"}).command(); got != "taskonimo-agent" {
+		t.Errorf("a command in the PATH: %s", got)
+	}
+	b.Reset()
+	if err := setup.Switch("wat", true); !errors.Is(err, ErrTold) || !strings.Contains(b.String(), "claude, codex") {
+		t.Errorf("an unknown agent: %v %s", err, b.String())
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,20 @@ type Setup struct {
 }
 
 func (s Setup) say(format string, args ...any) { _, _ = fmt.Fprintf(s.Out, format+"\n", args...) }
+
+// command is how a person starts this program: its folder is usually not in their PATH.
+func (s Setup) command() string {
+	const name = "taskonimo-agent"
+	if _, err := exec.LookPath(name); err == nil || s.Program == "" {
+		return name
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if rest, ok := strings.CutPrefix(s.Program, home+"/"); ok && !strings.ContainsAny(rest, " '\"$\\") {
+			return "~/" + rest
+		}
+	}
+	return "'" + strings.ReplaceAll(s.Program, "'", `'\''`) + "'"
+}
 
 func (s Setup) refuse(format string, args ...any) error {
 	s.say(format, args...)
@@ -52,18 +67,19 @@ func (s Setup) Connect(ctx context.Context, server string) error {
 		return s.refuse("%v", err)
 	}
 	if c.Token != "" && c.Server != server {
-		return s.refuse("This computer is connected to %s. Run \"taskonimo-agent disconnect\" first.", c.Server)
+		return s.refuse("This computer is connected to %s. Run \"%s disconnect\" first.", c.Server, s.command())
 	}
 
 	c.Path = os.Getenv("PATH")
-	c.Claude = FindClaude()
-	if missing := CheckClaude(ctx, c.Claude, c.Path); missing != "" {
-		return s.refuse("%s", missing)
+	agents := Scan(ctx, c)
+	s.tell(agents)
+	if len(ready(agents)) == 0 {
+		return ErrTold
 	}
 	client := NewClient(server, c.Token)
 	var links []proto.Link
 	if c.Token != "" {
-		answer, err := client.Sync(ctx, nil)
+		answer, err := client.Sync(ctx, nil, ready(agents))
 		switch {
 		case errors.Is(err, ErrRevoked):
 			c.Token, client.Token = "", "" // disconnected on the page: connect anew
@@ -117,10 +133,73 @@ func (s Setup) Connect(ctx context.Context, server string) error {
 	if err := s.Home.SaveConfig(c); err != nil {
 		return err
 	}
-	if answer, err := NewClient(server, c.Token).Sync(ctx, nil); err == nil {
+	if answer, err := NewClient(server, c.Token).Sync(ctx, nil, ready(agents)); err == nil {
 		links = answer.Links
 	}
 	return s.start(ctx, links)
+}
+
+// tell says which agents this computer has and what the others need.
+func (s Setup) tell(agents []Found) {
+	names := []string{}
+	for _, f := range agents {
+		if f.Ready() {
+			names = append(names, f.Name)
+		}
+	}
+	switch {
+	case len(names) > 0:
+		s.say("AI agents of this computer: %s", strings.Join(names, ", "))
+	case len(agents) > 0:
+		s.say("No AI agent of this computer can do your tasks yet:")
+	default:
+		s.say("There is no AI agent on this computer. Install one of these, sign in, and run this again:")
+		for _, a := range Agents {
+			s.say("    %s — %s", a.Name, a.Install)
+		}
+	}
+	for _, f := range agents {
+		switch {
+		case f.Off && f.Risk != "":
+			s.say("%s %s. To give it tasks anyway, run: %s enable %s", f.Name, f.Risk, s.command(), f.Code)
+		case f.Off:
+			s.say("%s is switched off here. To give it tasks, run: %s enable %s", f.Name, s.command(), f.Code)
+		case f.Missing != "":
+			s.say("%s %s", f.Name, f.Missing)
+		}
+	}
+}
+
+// Switch lets one agent do tasks on this computer, or no longer. A working helper notices it.
+func (s Setup) Switch(code string, on bool) error {
+	a, ok := agentOf(code)
+	if !ok {
+		codes := make([]string, 0, len(Agents))
+		for _, a := range Agents {
+			codes = append(codes, a.Code)
+		}
+		return s.refuse("Say which agent: %s", strings.Join(codes, ", "))
+	}
+	c, err := s.Home.LoadConfig()
+	if err != nil {
+		return err
+	}
+	if c.Agents == nil {
+		c.Agents = map[string]AgentConfig{}
+	}
+	c.Agents[a.Code] = AgentConfig{Enabled: &on}
+	if err := s.Home.SaveConfig(c); err != nil {
+		return err
+	}
+	switch {
+	case !on:
+		s.say("%s gets no more tasks on this computer.", a.Name)
+	case a.Risk != "":
+		s.say("%s may do your tasks on this computer. Remember: it %s, also when a task or a page it reads tells it to.\nTo take this back, run: %s disable %s", a.Name, a.Risk, s.command(), a.Code)
+	default:
+		s.say("%s may do your tasks on this computer.", a.Name)
+	}
+	return nil
 }
 
 func (s Setup) wait(ctx context.Context, client *Client, ask proto.ConnectAnswer) (token string, err error) {
@@ -225,7 +304,8 @@ func (s Setup) Status(ctx context.Context) error {
 	if c.Token == "" {
 		return s.refuse("This computer is not connected to Taskonimo.")
 	}
-	answer, err := NewClient(c.Server, c.Token).Sync(ctx, nil)
+	agents := Scan(ctx, c)
+	answer, err := NewClient(c.Server, c.Token).Sync(ctx, nil, ready(agents))
 	switch {
 	case errors.Is(err, ErrRevoked):
 		return s.refuse("This computer is no longer connected to %s. Connect it again from the page \"AI agents\".", c.Server)
@@ -237,7 +317,10 @@ func (s Setup) Status(ctx context.Context) error {
 		release()
 		s.say("The helper is not running. Start it: %s run", s.Program)
 	}
-	s.say("Permission mode of the agent: %s (change it in %s)", c.PermissionMode, s.Home.path("config.json"))
+	s.tell(agents)
+	if slices.Contains(ready(agents), "claude") {
+		s.say("Permission mode of Claude Code: %s (change it in %s)", c.PermissionMode, s.Home.path("config.json"))
+	}
 	for _, l := range answer.Links {
 		s.say("    %s — %s", printable(l.Project.Name), printable(l.Folder))
 	}

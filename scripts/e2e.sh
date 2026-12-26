@@ -2,7 +2,7 @@
 # A test for developers of this program, NOT the way to connect a computer: connecting never asks for a
 # password (see "Connecting a computer" in README.md). Never enter the password of a real account here.
 #
-# The helper against a real Taskonimo server, with a scripted `claude` (scripts/e2e.py): connect, ask,
+# The helper against a real Taskonimo server, with a scripted `claude` and `codex` (scripts/e2e.py): connect, ask,
 # answer, result, stop, a killed helper, disconnect. Usage:
 #   scripts/e2e.sh http://localhost:8094 ada@example.com PASSWORD
 # PASSWORD is the one of a throwaway account on a local test server: there is no person with a browser in

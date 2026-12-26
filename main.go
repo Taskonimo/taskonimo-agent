@@ -21,6 +21,8 @@ const usage = `taskonimo-agent takes the tasks you give to your agent in Taskoni
 
   taskonimo-agent connect [--server URL]   connect the project in this folder
   taskonimo-agent status                   show the connection and the current task
+  taskonimo-agent enable AGENT             let an agent do your tasks here
+  taskonimo-agent disable AGENT            no longer let it
   taskonimo-agent run                      work in the foreground
   taskonimo-agent disconnect               stop and forget the connection
   taskonimo-agent version
@@ -73,6 +75,8 @@ func run(ctx context.Context, args []string) error {
 		return setup.Connect(ctx, *server)
 	case "status":
 		return setup.Status(ctx)
+	case "enable", "disable":
+		return setup.Switch(flags.Arg(0), args[0] == "enable")
 	case "disconnect":
 		return setup.Disconnect(ctx, helper.RemoveService)
 	case "run":
@@ -106,11 +110,12 @@ func work(ctx context.Context, home helper.Home) error {
 	if errors.Is(err, helper.ErrRevoked) {
 		logger.Info("this computer was disconnected in Taskonimo; to use it again, run the command from the page \"AI agents\"")
 		// A new connection may have been made meanwhile.
-		if now, err := home.LoadConfig(); err != nil || now.Token != c.Token {
+		now, err := home.LoadConfig()
+		if err != nil || now.Token != c.Token {
 			return err
 		}
-		c.Token = ""
-		return home.SaveConfig(c)
+		now.Token = ""
+		return home.SaveConfig(now)
 	}
 	return err
 }

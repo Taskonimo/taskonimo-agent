@@ -2,6 +2,7 @@
   "run": "5f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c01",
   "turn": 2,
   "first": false,
+  "agent": "codex",
   "task": {
     "key": "WEB-42",
     "title": "Fix the login redirect"
