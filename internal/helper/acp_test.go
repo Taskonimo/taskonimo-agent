@@ -132,6 +132,11 @@ func acpTurn(t *testing.T, d acp, traits string) (turn Turn, steps *[]string, op
 	t.Helper()
 	turn = turnOf(t, "FAKE_ACP='acp "+traits+"' exec '"+os.Args[0]+"'")
 	turn.Agent = Agent{Code: "fake", Name: "Fake", driver: d}
+	dir, err := filepath.EvalSymlinks(turn.Copy.Root) // as the agent names it; on macOS /var is a link
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn.Copy = Copy{Root: dir, Work: dir}
 	turn.MCP = MCP{URL: "https://x.example/mcp", Token: "tkm_run_x"}
 	steps, opened = new([]string), new(string)
 	turn.OnStep = func(step, detail string) { *steps = append(*steps, step+" "+detail) }

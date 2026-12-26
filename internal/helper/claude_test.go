@@ -207,9 +207,9 @@ func TestAgentIsEnded(t *testing.T) {
 
 // TestEndLeftover: only a process that names the run is ended.
 func TestEndLeftover(t *testing.T) {
-	start := func(arg, env string) int {
-		cmd := exec.Command(fakeClaude(t, "sleep 60"), arg)
-		cmd.Env = append(os.Environ(), runMark+"="+env)
+	start := func(program, arg, env string) int {
+		cmd := exec.Command(program, arg)
+		cmd.Env = append(os.Environ(), "FAKE_COMMAND=sleep", runMark+"="+env)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -218,7 +218,12 @@ func TestEndLeftover(t *testing.T) {
 		t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 		return cmd.Process.Pid
 	}
-	ours, marked, foreign := start(runA, ""), start("x", runA), start(runB, runB)
+	self, err := os.Executable() // macOS hides the environment of a script, that is of /bin/sh
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fakeClaude(t, "sleep 60")
+	ours, marked, foreign := start(script, runA, ""), start(self, "x", runA), start(script, runB, runB)
 	time.Sleep(100 * time.Millisecond)
 	_ = EndLeftover(ours, runA, t.TempDir(), time.Second)
 	_ = EndLeftover(marked, runA, t.TempDir(), time.Second)
