@@ -106,6 +106,7 @@ func fakeACP(traits []string) {
 			ask(`"toolCallId":"5","kind":"edit","locations":[{"path":"` + dir + `/new/file"}]`)
 			ask(`"toolCallId":"6","kind":"edit","locations":[{"path":"` + dir + `/a"},{"path":"/etc/passwd"}]`)
 			ask(`"toolCallId":"7","kind":"other","name":"mcp__taskonimo__get_task","title":"rm -rf"`)
+			ask(`"toolCallId":"8","kind":"other","title":"mcp__taskonimo__get_task"`)
 			say("9", "Let me ask {this}.\n```json\n")
 			say("9", acpAnswer+"\n```")
 			answer(`{"stopReason":"end_turn"}`)
@@ -153,8 +154,8 @@ func TestACP(t *testing.T) {
 			answers = append(answers, map[bool]string{true: "yes", false: "no"}[strings.Contains(l, `"optionId":"yes"`)])
 		}
 	}
-	if got := strings.Join(answers, " "); got != "no yes no yes" {
-		t.Errorf("a command, a file here, a file elsewhere, Taskonimo: %s", got)
+	if got := strings.Join(answers, " "); got != "no yes no yes no" {
+		t.Errorf("a command, a file here, a file elsewhere, Taskonimo, one that only calls itself so: %s", got)
 	}
 	// It is told that the turn is over and ends by itself.
 	if !strings.HasSuffix(strings.TrimSpace(log), "END") || time.Since(began) > 4*time.Second {
@@ -165,7 +166,7 @@ func TestACP(t *testing.T) {
 func TestACPAllowsAll(t *testing.T) {
 	turn, _, _ := acpTurn(t, acp{allow: true}, "")
 	turn.Do(context.Background())
-	if log := sh(t, turn.Copy.Work, "cat log"); strings.Count(log, `"optionId":"yes"`) != 4 {
+	if log := sh(t, turn.Copy.Work, "cat log"); strings.Count(log, `"optionId":"yes"`) != 5 {
 		t.Errorf("an agent that was allowed everything is refused something:\n%s", log)
 	}
 }

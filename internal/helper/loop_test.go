@@ -261,7 +261,12 @@ func startHelper(t *testing.T, h Home, s *fakeServer) (stop func() error) {
 	program := fakeClaude(t, "DIR='"+dir+"'\n"+scripted)
 	p := NewHelper(h, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	p.Every, p.Report, p.Retry, p.Grace = 300*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 300*time.Millisecond
-	p.Find = func(context.Context, []Found, bool) []Found { return s.found(program) }
+	p.Find = func(_ context.Context, known []Found, full bool) []Found {
+		if !full {
+			return known
+		}
+		return s.found(program)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- p.Run(ctx) }()
