@@ -2,10 +2,12 @@ package helper
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +26,12 @@ func fakeCommand(kind string) {
 	switch kind {
 	case "stubborn":
 		signal.Ignore(syscall.SIGTERM)
+	case "parent": // its child does not listen, and nothing tells whose it is
+		child := self("stubborn", "")
+		child.Env = []string{"FAKE_COMMAND=stubborn"}
+		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		_ = child.Start()
+		_ = os.WriteFile(os.Getenv("FAKE_PREFIX")+"child", []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 	case "daemon": // makes itself a service, as tmux does
 		cmd := self("server", "")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -70,18 +78,25 @@ func pidIn(t *testing.T, file string) string {
 // TestStopEndsDetached: a stop, and silence, also end the commands the agent detached from itself, but
 // not what others may use.
 func TestStopEndsDetached(t *testing.T) {
-	ended := []string{"held", "unmarked", "lost", "stubborn"}
-	stays := []string{"server", "person", "service", "elsewhere"}
+	ended := []string{"held", "unmarked", "lost", "stubborn", "nested"}
+	stays := []string{"server", "person", "service", "held-service", "elsewhere"}
 	for _, silent := range []bool{false, true} {
 		t.Run(map[bool]string{false: "a stop", true: "silence"}[silent], func(t *testing.T) {
 			t.Parallel()
+			self, err := os.Executable()
+			service := filepath.Join(t.TempDir(), "opencode")
+			if err = errors.Join(err, os.Symlink(self, service)); err != nil {
+				t.Fatal(err)
+			}
 			turn := turnOf(t, "trap '' TERM\n"+
 				detached(fake(t, "sleep"), "held", "wait")+
 				detached("env -i "+fake(t, "sleep"), "unmarked", "wait")+ // known only by its parent
 				detached(fake(t, "sleep"), "lost", "")+
 				detached(fake(t, "stubborn"), "stubborn", "")+
 				detached(fake(t, "daemon"), "daemon", "")+
-				detached(fakeProgram(t, "opencode", "sleep 60 & wait")+" serve --service", "service", "")+
+				detached("env FAKE_COMMAND=sleep "+service+" serve --service", "service", "")+
+				detached("env FAKE_COMMAND=sleep "+service+" serve --service", "held-service", "wait")+
+				detached("env FAKE_COMMAND=sleep "+service+" run nested", "nested", "wait")+
 				detached("(cd / && exec "+fake(t, "sleep")+")", "elsewhere", "")+
 				"while :; do sleep 1; done")
 			turn.Silence, turn.Grace = 20*time.Second, 500*time.Millisecond
@@ -96,6 +111,8 @@ func TestStopEndsDetached(t *testing.T) {
 			for _, name := range append(ended, stays...) {
 				pids[name] = pidIn(t, filepath.Join(turn.Copy.Work, name))
 			}
+			daemon := pidIn(t, filepath.Join(turn.Copy.Work, "daemon"))
+			until(t, "the start of the server is over", func() bool { return !alive(daemon) })
 			time.Sleep(300 * time.Millisecond) // for "cd /" and for the signals to be ignored
 			for name, pid := range pids {
 				if !alive(pid) {
@@ -141,10 +158,9 @@ func TestLeftoverDetached(t *testing.T) {
 			start := func(run, prefix string) int {
 				cmd := exec.Command(fakeClaude(t, detached(fake(t, "sleep"), prefix+"lost", "")+
 					detached("env -i "+fake(t, "sleep"), prefix+"held", "wait")+
-					// Its parent ends first, and then nothing tells whose it is.
-					detached(`bash -c "trap \"exit\" TERM; env -i `+fake(t, "stubborn")+` & echo \$! > `+prefix+`child; wait"`, prefix+"parent", "")+
-					"while :; do sleep 1; done"))
-				cmd.Dir, cmd.Env = dir, append(os.Environ(), runMark+"="+run)
+					detached(fake(t, "parent"), prefix+"parent", "")+
+					"while :; do sleep 1; done"), run)
+				cmd.Dir, cmd.Env = dir, append(os.Environ(), runMark+"="+run, "FAKE_PREFIX="+prefix)
 				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 				if err := cmd.Start(); err != nil {
 					t.Fatal(err)
@@ -195,6 +211,15 @@ func TestStrays(t *testing.T) {
 		{pid: 30, parent: 1, group: 30, command: "vim claude"},
 		{pid: 40, parent: 1, group: 41, command: "sleep 6"}, // the pid of a known one, taken by another
 		{pid: 50, parent: 51, group: 50}, {pid: 51, parent: 50, group: 50},
+		{pid: 60, parent: 1, group: 60, command: "node dev", marked: true},
+		{pid: 61, parent: 60, group: 61, leader: true, command: "chrome"},
+		{pid: 70, parent: 1, group: 70, command: "zellij --server", marked: true}, // leads no session
+		{pid: 71, parent: 70, group: 71, leader: true, terminal: true, command: "bash", marked: true},
+		{pid: 72, parent: 71, group: 72, terminal: true, command: "vim", marked: true},
+		{pid: 80, parent: 1, group: 80, command: "SCREEN"}, // its mark is hidden
+		{pid: 81, parent: 80, group: 81, command: "npm run dev", marked: true},
+		{pid: 90, parent: 1, group: 90, leader: true, command: "tmux", marked: true},
+		{pid: 91, parent: 90, group: 91, command: "npm run dev", marked: true},
 	} {
 		p.pid, p.group = p.pid+none, p.group+none
 		if p.parent != 1 {
@@ -202,19 +227,30 @@ func TestStrays(t *testing.T) {
 		}
 		all[p.pid] = p
 	}
-	got := strays(all, 10+none, map[int]int{40 + none: 40 + none}, "")
-	if len(got) != 2 || got[12+none] != 12+none || got[13+none] != 13+none {
+	here, err := os.Getwd() // where the made up processes are said to work
+	if err != nil {
+		t.Fatal(err)
+	}
+	folderOf = func(int) string { return here }
+	defer func() { folderOf = currentFolder }()
+	var got []int
+	for pid := range strays(all, 10+none, map[int]int{40 + none: 40 + none}, here) {
+		got = append(got, pid-none)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []int{12, 13, 60, 61}) {
 		t.Errorf("got %v", got)
 	}
 }
 
-func TestIsAgent(t *testing.T) {
+func TestIsService(t *testing.T) {
 	for command, want := range map[string]bool{
-		"/x/bin/opencode.exe serve": true, "/x/.opencode serve": true, "claude": true, "/bin/sh -e /x/codex app-server": true,
-		"/h/.local/share/claude/versions/2.1.358 --x": true, "node /x/kiro-cli acp": true,
-		"vim claude": false, "/bin/bash -c /x/run claude": false, "sleep 5": false, "": false, "/x/claude/project/server": false,
+		"/x/bin/opencode.exe serve": true, "/x/.opencode serve --port 1": true, "/bin/sh -e /x/codex app-server": true,
+		"/h/.local/share/claude/versions/2.1.358 daemon run": true, "node --flag /x/opencode serve": true,
+		"claude": false, "claude -p server": false, "codex exec serve": false, "tail -f /x/.claude /x/log": false,
+		"sleep 5": false, "": false, "/x/claude/project/server serve": false,
 	} {
-		if got := (process{pid: 1 << 30, command: command}).isAgent(); got != want {
+		if got := (process{command: command}).isService(); got != want {
 			t.Errorf("%q: %v", command, got)
 		}
 	}

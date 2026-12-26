@@ -22,9 +22,10 @@ import (
 // TestRealAgent gives a small task to an agent that is installed and signed in here, in a new
 // repository: a tool of Taskonimo, a commit, a question, and the answer to it in a new process.
 //
-// STOP=1234 stops the agent in the middle of a command that sleeps so many seconds instead; HOW="in the background with your
-// own tool for that" says how the agent has to start the command. OWN=1 puts a
-// server named taskonimo into the settings of the project. ENABLED=1 is the person's "enable" of an agent without its own protection here.
+// STOP=1234 stops the agent in the middle of a command that sleeps so many seconds instead;
+// HOW="in the background with your own tool for that" says how the agent has to start it. OWN=1 puts a
+// server named taskonimo into the settings of the project. ENABLED=1 is the person's "enable" of an agent
+// without its own protection here.
 //
 //	AGENT=codex go test -tags real -count=1 -v -run TestRealAgent ./internal/helper
 func TestRealAgent(t *testing.T) {
