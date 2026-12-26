@@ -34,6 +34,12 @@ func (codex) command(t Turn) (args, env []string, stdin string, err error) {
 	set("mcp_servers.taskonimo.bearer_token_env_var", tokenVariable)
 	set("mcp_servers.taskonimo.required", true)
 	set("mcp_servers.taskonimo.default_tools_approval_mode", "approve")
+	if t.Model != "" {
+		set("model", t.Model)
+	}
+	if t.Effort != "" {
+		set("model_reasoning_effort", t.Effort)
+	}
 	if !t.Config.OwnMCPServers {
 		names, err := codexServers(t)
 		if err != nil {

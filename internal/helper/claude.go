@@ -6,7 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 )
 
 // claude runs Claude Code with `claude -p`: one process for a turn, the prompt on stdin, one JSON
@@ -20,13 +23,38 @@ func (claude) command(t Turn) (args, env []string, stdin string, err error) {
 	if !t.Config.OwnMCPServers {
 		args = append(args, "--strict-mcp-config")
 	}
-	if t.Config.Model != "" {
+	switch {
+	case t.Model != "":
+		// Without this it would go on with another model when the account does not have the chosen one.
+		args, env = append(args, "--model", t.Model), []string{"CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1"}
+	case t.Config.Model != "":
 		args = append(args, "--model", t.Config.Model)
 	}
-	if t.Conversation != "" {
-		return append(args, "--resume", t.Conversation), nil, t.Prompt, nil
+	if t.Effort != "" {
+		if !slices.Contains(claudeEfforts(t), t.Effort) {
+			return nil, nil, "", &failure{noEffort, t.Effort}
+		}
+		args = append(args, "--effort", t.Effort)
 	}
-	return append(args, "--session-id", t.Run), nil, t.Prompt, nil
+	if t.Conversation != "" {
+		return append(args, "--resume", t.Conversation), env, t.Prompt, nil
+	}
+	return append(args, "--session-id", t.Run), env, t.Prompt, nil
+}
+
+var claudeEffort = regexp.MustCompile(`--effort <[^>]*>[^()]*\(([^)]*)\)`)
+
+// claudeEfforts are the levels this version of Claude Code has, by its own help. One it does not know it
+// only warns about, and then uses its default.
+func claudeEfforts(t Turn) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), checkTime)
+	defer cancel()
+	help, err := runnerOf(t.Program, t.Path)(ctx, "--help")
+	m := claudeEffort.FindStringSubmatch(help)
+	if err != nil || m == nil {
+		return nil
+	}
+	return strings.FieldsFunc(m[1], func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 }
 
 type claudeLine struct {

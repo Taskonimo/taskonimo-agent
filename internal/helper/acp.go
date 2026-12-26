@@ -23,10 +23,20 @@ type acp struct {
 	must bool
 	// allow answers yes to everything the agent asks for; only for an agent with a Risk.
 	allow bool
+	// efforts are the reasoning levels it takes as an argument, for an agent that has no option for them
+	// in a session and does not say when it does not know one.
+	efforts []string
 }
 
-func (d acp) command(Turn) (args, env []string, stdin string, err error) {
-	return d.args, d.env, "", nil
+func (d acp) command(t Turn) (args, env []string, stdin string, err error) {
+	args = d.args
+	if t.Effort != "" && d.efforts != nil {
+		if !slices.Contains(d.efforts, t.Effort) {
+			return nil, nil, "", &failure{noEffort, t.Effort}
+		}
+		args = append(slices.Clone(args), "--effort", t.Effort)
+	}
+	return args, d.env, "", nil
 }
 
 type acpMessage struct {
@@ -138,16 +148,7 @@ func (c *acpTalk) turn() {
 			return
 		}
 	}
-	var session struct {
-		ID    string `json:"sessionId"`
-		Modes struct {
-			Now string `json:"currentModeId"`
-			All []struct {
-				ID string `json:"id"`
-			} `json:"availableModes"`
-		} `json:"modes"`
-		Options []acpOption `json:"configOptions"`
-	}
+	var session acpSession
 	if !c.call(method, place, &session) {
 		c.s.lost = c.t.Conversation != "" && !c.s.signedOut && acpLost.MatchString(c.s.said)
 		return
@@ -162,6 +163,10 @@ func (c *acpTalk) turn() {
 	}
 	if id == "" {
 		c.fail("%s did not open a conversation.", c.t.Agent.Name)
+		return
+	}
+	// The mode comes last: with it the agent judges what is safe, and another model may change it.
+	if !c.choose(id, &session) {
 		return
 	}
 	if c.mode != "" {
@@ -204,11 +209,82 @@ func (c *acpTalk) turn() {
 	}
 }
 
+type acpSession struct {
+	ID    string `json:"sessionId"`
+	Modes struct {
+		Now string `json:"currentModeId"`
+		All []struct {
+			ID string `json:"id"`
+		} `json:"availableModes"`
+	} `json:"modes"`
+	Models struct { // of an agent without an option for the model
+		All []acpModel `json:"availableModels"`
+	} `json:"models"`
+	Options []acpOption `json:"configOptions"`
+}
+
+type acpModel struct {
+	ID string `json:"modelId"`
+}
+
 type acpOption struct {
 	ID       string          `json:"id"`
 	Category string          `json:"category"`
 	Now      json.RawMessage `json:"currentValue"`
 	Options  json.RawMessage `json:"options"`
+}
+
+func (o acpOption) is(value string) bool {
+	var now string
+	return json.Unmarshal(o.Now, &now) == nil && now == value
+}
+
+func (s *acpSession) option(category string) *acpOption {
+	i := slices.IndexFunc(s.Options, func(o acpOption) bool { return o.Category == category })
+	if i < 0 {
+		return nil
+	}
+	return &s.Options[i]
+}
+
+// choose sets the model and the reasoning level the role names, in this order: the levels depend on the
+// model.
+func (c *acpTalk) choose(session string, s *acpSession) bool {
+	if c.t.Model != "" && !c.set(session, s, "model", c.t.Model, noModel) {
+		return false
+	}
+	return c.t.Effort == "" || c.efforts != nil || c.set(session, s, "thought_level", c.t.Effort, noEffort)
+}
+
+// set gives an option of the session a value. A value the agent does not have ends the turn with the
+// code lacks, before the agent does anything.
+func (c *acpTalk) set(session string, s *acpSession, category, value, lacks string) bool {
+	o := s.option(category)
+	switch {
+	case o != nil && o.is(value):
+		return true
+	case o != nil:
+		var after acpSession
+		if !c.call("session/set_config_option", map[string]any{"sessionId": session, "configId": o.ID, "value": value}, &after) {
+			if !c.s.ended || c.s.signedOut { // it is gone, or has another reason
+				return false
+			}
+			break
+		}
+		if after.Options == nil {
+			return true
+		}
+		s.Options = after.Options
+		if o = s.option(category); o != nil && o.is(value) {
+			return true
+		}
+	case category == "model" && slices.ContainsFunc(s.Models.All, func(m acpModel) bool { return m.ID == value }):
+		// Kiro says yes to every name, so the list was looked at.
+		return c.call("session/set_model", map[string]any{"sessionId": session, "modelId": value}, nil)
+	}
+	c.fail("%s", value)
+	c.s.lacks = lacks
+	return false
 }
 
 // modeOption is the option of a session that has the mode among its values; now: it is in it already.

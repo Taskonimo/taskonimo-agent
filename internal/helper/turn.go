@@ -51,7 +51,10 @@ type Turn struct {
 	Prompt       string
 	Instructions string
 	MCP          MCP
-	Config       Config
+	Config       Config // as it counts for the project
+	Model        string // what the role names; empty: what the config or the agent itself says
+	Effort       string // its reasoning level
+	Place        int    // see placeMark
 
 	Silence time.Duration // without output for so long the agent is given up
 	Grace   time.Duration // between asking it to end and ending it
@@ -97,6 +100,7 @@ type stream struct {
 	ended     bool            // the agent ended its turn itself
 	failed    bool            // … with an error
 	said      string          // the error
+	lacks     string          // the code of the failure when it does not have the model or level the role names
 	answer    json.RawMessage // the answer of an agent that keeps to the schema
 	messages  []string        // what the others said, oldest first
 }
@@ -121,6 +125,33 @@ func agentEnv(path string) []string {
 // runMark names the run in the environment of its agent, see EndLeftover.
 const runMark = "TASKONIMO_RUN"
 
+// placeMark is the number of the run among those at work on this computer, from 1. The scripts of a
+// project can keep ports and databases apart by it.
+const placeMark = "TASKONIMO_PLACE"
+
+// What a role names and an agent does not have.
+const (
+	noModel  = "model_unavailable"
+	noEffort = "effort_unavailable"
+)
+
+var (
+	aboutEffort = regexp.MustCompile(`(?i)reasoning[._ -]?effort|thinking level`)
+	aboutModel  = regexp.MustCompile(`(?i)issue with the selected model|(unknown|invalid|unsupported) model|model_not_found|\bmodel\b.{0,150}(not supported|not found|does not exist|do(es)? not have access|not available)`)
+)
+
+// lacking tells from an error whether it is about the model or level of the role: neither is ever
+// replaced by another without a word, so the person has to read which one it was.
+func (t Turn) lacking(said string) (code, value string) {
+	switch {
+	case t.Effort != "" && aboutEffort.MatchString(said):
+		return noEffort, t.Effort
+	case t.Model != "" && aboutModel.MatchString(said):
+		return noModel, t.Model
+	}
+	return "", ""
+}
+
 // whole is the prompt of an agent that has no separate place for the rules.
 func (t Turn) whole() string {
 	return t.Instructions + ourServerRule + "\n\n" + answerRules + "\n\n# This turn\n\n" + t.Prompt
@@ -142,10 +173,12 @@ func (t Turn) step(step, detail string) {
 func (t Turn) Do(ctx context.Context) Outcome {
 	args, env, input, err := t.Agent.driver.command(t)
 	if err != nil {
-		return Outcome{Status: proto.Failed, Failure: "agent_error", Detail: cut(err.Error(), proto.MaxFailure)}
+		f := &failure{"agent_error", err.Error()}
+		_ = errors.As(err, &f)
+		return Outcome{Status: proto.Failed, Failure: f.code, Detail: cut(f.detail, proto.MaxFailure)}
 	}
 	cmd := exec.Command(t.Program, args...)
-	cmd.Dir, cmd.Env = t.Copy.Work, append(append(agentEnv(t.Path), env...), runMark+"="+t.Run)
+	cmd.Dir, cmd.Env = t.Copy.Work, append(append(agentEnv(t.Path), env...), runMark+"="+t.Run, placeMark+"="+strconv.Itoa(max(t.Place, 1)))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // so that all of its children can be ended
 	cmd.WaitDelay = 3 * time.Second                       // a child left behind may hold the pipes
 	stderr := &tail{max: 4000}
@@ -235,6 +268,11 @@ wait:
 	}
 	o := s.outcome(t.Agent, err, silent, t.Silence)
 	o.Log = stderr.String()
+	if o.Failure == "agent_error" {
+		if code, value := t.lacking(s.said); code != "" {
+			o.Failure, o.Detail, o.Log = code, value, strings.TrimSpace(o.Log+"\n"+s.said)
+		}
+	}
 	o.NoConversation = t.Conversation != "" && !s.opened && (s.lost || t.Agent.lost(o.Log+" "+s.said))
 	if left != nil {
 		o.Log = strings.TrimSpace(o.Log + "\n" + left.Error())
@@ -338,6 +376,8 @@ func (s stream) outcome(a Agent, exit error, silent bool, limitOf time.Duration)
 		s.answer = lastAnswer(s.messages)
 	}
 	switch {
+	case s.lacks != "":
+		return fail(s.lacks, said)
 	case silent:
 		return fail("agent_silent", fmt.Sprintf("The agent said nothing for %d minutes.", int(limitOf.Minutes())))
 	case s.ended && !s.failed && len(s.answer) > 0:

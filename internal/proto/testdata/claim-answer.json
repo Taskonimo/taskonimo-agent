@@ -3,6 +3,7 @@
   "turn": 2,
   "first": false,
   "agent": "codex",
+  "place": 2,
   "task": {
     "key": "WEB-42",
     "title": "Fix the login redirect"
@@ -16,6 +17,8 @@
   ],
   "brief": "{\"task\":{\"key\":\"WEB-42\"}}",
   "instructions": "You work on the Taskonimo task WEB-42.",
+  "model": "gpt-5.6",
+  "effort": "high",
   "mcp": {
     "url": "https://app.taskonimo.com/mcp",
     "token": "tkm_run_k7S2x0H2vQm0b1bC3d4E5f6G7h8I9j0K1l2M3n4O5p6"

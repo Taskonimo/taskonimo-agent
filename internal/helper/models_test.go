@@ -1,0 +1,256 @@
+package helper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
+)
+
+// The answers are cut from those of the real programs.
+var modelAnswers = map[string]struct{ args, out, want string }{
+	"codex": {"debug models", `{"models":[
+{"slug":"gpt-reserve","visibility":"hide","supported_reasoning_levels":[{"effort":"low"}]},
+{"slug":"gpt-6-luna","visibility":"list","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"xhigh"}]},
+{"slug":"gpt-x","visibility":"list"}]}`, "gpt-6-luna[low xhigh] gpt-x[]"},
+	"antigravity": {"models", "Fetching available models...\ngemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\ngemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\nplain\tPlain\n",
+		"gemini-helium[high low] gemini-4-hydrogen[xhigh] plain[]"},
+	"grok":     {"models", "You are logged in with grok.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-code\n", "grok-4.7[] grok-code[]"},
+	"opencode": {"models --standalone", "opencode/big-pickle\nopenrouter/a/b:free\n", "opencode/big-pickle[] openrouter/a/b:free[]"},
+	"kiro": {"chat --list-models --format json", `{"models":[{"model_name":"auto","model_id":"auto","rate_unit":"Credit"},{"model_id":"glm-5"}],"default_model":"auto"}`,
+		"auto[low medium high xhigh max] glm-5[low medium high xhigh max]"},
+}
+
+func TestModels(t *testing.T) {
+	for _, a := range Agents {
+		c, ok := modelAnswers[a.Code]
+		if ok != (a.models != nil) {
+			t.Errorf("%s: asked for its models: %v", a.Code, a.models != nil)
+		}
+		if !ok {
+			continue
+		}
+		say := func(out string, err error) string {
+			models, _ := a.models(context.Background(), func(_ context.Context, args ...string) (string, error) {
+				if strings.Join(args, " ") != c.args {
+					t.Errorf("%s is asked with %q", a.Code, args)
+				}
+				return out, err
+			})
+			var got []string
+			for _, m := range models {
+				if m.Efforts == nil {
+					t.Errorf("%s: %s has null for its levels", a.Code, m.ID)
+				}
+				got = append(got, m.ID+fmt.Sprint(m.Efforts))
+			}
+			return strings.Join(got, " ")
+		}
+		if got := say(c.out, nil); got != c.want {
+			t.Errorf("%s: %s\nwant %s", a.Code, got, c.want)
+		}
+		// A version that answers in another way costs the list and nothing else.
+		for _, out := range []string{"", "Something new\n  for you\n", `{}`, `{"models":"x"}`, `[]`, "\x00\x1b[31m"} {
+			if got := say(out, nil); got != "" {
+				t.Errorf("%s makes %q of %q", a.Code, got, out)
+			}
+		}
+		if got := say("", errors.New("exit 1")); got != "" {
+			t.Errorf("%s makes %q of an error", a.Code, got)
+		}
+	}
+}
+
+// TestModelsAreTold: the server hears a list once, and again when the program is another one.
+func TestModelsAreTold(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	codex, _ := agentOf("codex")
+	fake := fakeProgram(t, "codex", `echo x >> '`+h.path("asked")+`'; cat '`+h.path("list")+`'`)
+	list := func(model string) {
+		if err := os.WriteFile(h.path("list"), []byte(`{"models":[{"slug":"`+model+`"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list("gpt-1")
+	s.find = func(string) []Found { return []Found{{Agent: codex, Program: fake}} }
+	startHelper(t, h, s)
+	told := func() (models []string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, in := range s.asked {
+			for _, m := range in.Models["codex"] {
+				models = append(models, m.ID)
+			}
+		}
+		return models
+	}
+	until(t, "the list", func() bool { return fmt.Sprint(told()) == "[gpt-1]" })
+	list("gpt-2")
+	time.Sleep(700 * time.Millisecond) // two more looks
+	if got := fmt.Sprint(told()); got != "[gpt-1]" || strings.Count(text(h, "asked"), "x") != 1 {
+		t.Errorf("told %s, asked %q", got, text(h, "asked"))
+	}
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(fake, later, later); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the new list", func() bool { return fmt.Sprint(told()) == "[gpt-1 gpt-2]" })
+}
+
+func TestStaleModels(t *testing.T) {
+	v := time.Now().Add(-time.Hour)
+	list := []proto.Model{{ID: "m"}}
+	for name, c := range map[string]struct {
+		o    offer
+		want bool
+	}{
+		"never asked":          {offer{}, true},
+		"asked today":          {offer{program: "/a", version: v, asked: time.Now().Add(-23 * time.Hour), models: list}, false},
+		"asked yesterday":      {offer{program: "/a", version: v, asked: time.Now().Add(-25 * time.Hour), models: list}, true},
+		"another program":      {offer{program: "/b", version: v, asked: time.Now(), models: list}, true},
+		"another version":      {offer{program: "/a", version: v.Add(1), asked: time.Now(), models: list}, true},
+		"no answer just now":   {offer{program: "/a", version: v, asked: time.Now()}, false},
+		"no answer long since": {offer{program: "/a", version: v, asked: time.Now().Add(-2 * time.Hour)}, true},
+	} {
+		if got := c.o.stale("/a", v); got != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	known := map[string]offer{"codex": {models: list, told: true}}
+	if heard(known, map[string]offer{"codex": {}}) || len(known["codex"].models) != 1 || len(untold(known)) != 0 {
+		t.Errorf("an agent that says nothing today loses its list: %+v", known)
+	}
+	if !heard(known, map[string]offer{"codex": {models: []proto.Model{{ID: "n"}}}}) || untold(known)["codex"][0].ID != "n" {
+		t.Errorf("a new list is not told: %+v", known)
+	}
+}
+
+const claudeHelp = `if [ "$1" = --help ]; then echo "  --effort <level>    Effort level for the current session
+                      (low, medium, high, xhigh, max)
+  --environment <id>  Create (nope)"; exit; fi
+echo "$@" > args; echo "$CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK" > env; cat > /dev/null
+`
+
+func failing(text string) string {
+	return `echo '{"type":"result","subtype":"success","is_error":true,"result":"` + text + `"}'`
+}
+
+// TestClaudeChoice: the model and level of a role go to Claude Code, before those of the computer, and
+// what it does not have ends the turn with its name.
+func TestClaudeChoice(t *testing.T) {
+	turn := turnOf(t, claudeHelp+initLine+"\n"+result(answerDone))
+	turn.Model, turn.Effort, turn.Config.Model = "opus", "xhigh", "haiku"
+	o := turn.Do(context.Background())
+	args, env := sh(t, turn.Copy.Work, "cat args"), sh(t, turn.Copy.Work, "cat env")
+	if o.Status != proto.Ready || !strings.Contains(args, "--model opus --effort xhigh") || strings.Contains(args, "haiku") || env != "1" {
+		t.Errorf("%+v\n%s\n%q", o, args, env)
+	}
+	turn.Model, turn.Effort = "", ""
+	turn.Do(context.Background())
+	if args, env := sh(t, turn.Copy.Work, "cat args"), sh(t, turn.Copy.Work, "cat env"); !strings.Contains(args, "--model haiku") || strings.Contains(args, "--effort") || env != "" {
+		t.Errorf("without a role: %s %q", args, env)
+	}
+
+	for _, c := range []struct{ script, model, effort, code, detail string }{
+		{claudeHelp + "touch started", "", "nope", noEffort, "nope"},
+		{"exit 1", "", "high", noEffort, "high"}, // a version without levels
+		{claudeHelp + initLine + "\n" + failing("There is an issue with the selected model (opus-9). It may not exist or you may not have access to it."), "opus-9", "low", noModel, "opus-9"},
+		{claudeHelp + initLine + "\n" + failing("API Error: 500 the model stumbled"), "opus", "low", "agent_error", "API Error: 500 the model stumbled"},
+		{claudeHelp + initLine + "\n" + failing("There is an issue with the selected model (x)."), "", "", "agent_error", "There is an issue with the selected model (x)."},
+	} {
+		turn := turnOf(t, c.script)
+		turn.Model, turn.Effort = c.model, c.effort
+		o := turn.Do(context.Background())
+		if o.Failure != c.code || o.Detail != c.detail {
+			t.Errorf("%+v: %+v", c, o)
+		}
+		if _, err := os.Stat(turn.Copy.Work + "/started"); err == nil {
+			t.Error("it began with a level it does not have")
+		}
+	}
+}
+
+func TestCodexChoice(t *testing.T) {
+	turn, _, _ := drive(t, "codex", `[ "$1" = mcp ] && echo "[]" && exit; echo "$@" > args; `+codexTurn)
+	turn.Model, turn.Effort = "gpt-6-luna", "xhigh"
+	if o := turn.Do(context.Background()); o.Status != proto.Ready {
+		t.Errorf("%+v", o)
+	}
+	if args := sh(t, turn.Copy.Work, "cat args"); !strings.Contains(args, `-c model="gpt-6-luna" -c model_reasoning_effort="xhigh"`) {
+		t.Error(args)
+	}
+	for said, want := range map[string]string{
+		`The 'gpt-9' model is not supported when using Codex with a ChatGPT account.`:                  noModel,
+		`Unsupported value: 'huge' is not supported with the 'gpt-9' model. (param: reasoning.effort)`: noEffort,
+		`The model "gpt-9" does not exist or you do not have access to it.`:                            noModel,
+		`stream disconnected`: "agent_error",
+		`You have hit your usage limit for the gpt-9 model, which is not available until tomorrow.`: "usage_limit",
+	} {
+		turn, _, _ := drive(t, "codex", `[ "$1" = mcp ] && echo "[]" && exit; cat <<'X'
+{"type":"thread.started","thread_id":"th-1"}
+{"type":"turn.failed","error":{"message":`+fmt.Sprintf("%q", said)+`}}
+X`)
+		turn.Model, turn.Effort = "gpt-9", "huge"
+		o := turn.Do(context.Background())
+		if o.Failure != want || (want == noModel && o.Detail != "gpt-9") || (want == noEffort && o.Detail != "huge") {
+			t.Errorf("%s: %+v", said, o)
+		}
+	}
+}
+
+// TestACPChoice: the options of the session take the model and then the level, since the levels depend
+// on the model. Nothing begins with a value the agent does not have, also when it says yes to it.
+func TestACPChoice(t *testing.T) {
+	kiro := acp{efforts: kiroEfforts}
+	for _, c := range []struct {
+		d                      acp
+		traits, model, effort  string
+		code, detail, has, not string
+	}{
+		{acp{}, "choice", "big", "max", "", "", `"value":"big"|"value":"max"`, ""},
+		{acp{}, "choice", "small", "low", "", "", "", "set_config_option"},       // it has both already
+		{acp{}, "choice", "small", "max", noEffort, "max", "", "session/prompt"}, // only big has it
+		{acp{}, "choice", "nope", "", noModel, "nope", "", "session/prompt"},
+		{acp{}, "choice yes", "nope", "", noModel, "nope", "", "session/prompt"}, // it says yes and stays with its own
+		{acp{}, "", "big", "", noModel, "big", "", "session/prompt"},             // it has no such option
+		{acp{}, "", "", "high", noEffort, "high", "", "session/prompt"},
+		{acp{mode: "auto"}, "choice", "big", "", "", "", `"modeId":"auto"`, ""},
+		{kiro, "list", "glm-5", "high", "", "", `"modelId":"glm-5"`, ""},
+		{kiro, "list load", "glm-5", "", "", "", `"modelId":"glm-5"`, ""},
+		{kiro, "list", "nope", "", noModel, "nope", "", "session/set_model"},
+		{kiro, "list", "", "nope", noEffort, "nope", "", "initialize"},
+		{acp{}, "choice signedout", "big", "", "not_signed_in", "Fake is not signed in on this computer.", "", "session/prompt"},
+	} {
+		turn, _, _ := acpTurn(t, c.d, c.traits)
+		turn.Model, turn.Effort = c.model, c.effort
+		if strings.Contains(c.traits, "load") {
+			turn.Conversation = "ses_1"
+		}
+		o := turn.Do(context.Background())
+		log := sh(t, turn.Copy.Work, "touch log; cat log")
+		if o.Failure != c.code || (c.code != "" && o.Detail != c.detail) || (c.code == "" && o.Status != proto.Waiting) {
+			t.Errorf("%+v: %+v", c, o)
+		}
+		if c.not != "" && strings.Contains(log, c.not) {
+			t.Errorf("%+v: %s in the log:\n%s", c, c.not, log)
+		}
+		at := 0
+		for _, want := range strings.Split(c.has, "|") {
+			i := strings.Index(log[at:], want)
+			if i < 0 {
+				t.Errorf("%+v: no %s in its place in the log:\n%s", c, want, log)
+				break
+			}
+			at += i
+		}
+	}
+	if args, _, _, err := kiro.command(Turn{Effort: "high"}); err != nil || strings.Join(args, " ") != "--effort high" {
+		t.Errorf("%q %v", args, err)
+	}
+}

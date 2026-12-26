@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Taskonimo/taskonimo-agent/internal/proto"
 )
 
-// Helper takes turns from the server and gives them to the agent, one at a time.
+// Helper takes turns from the server and gives them to the agents. The server decides how many work at
+// the same time.
 type Helper struct {
 	Home   Home
 	Config Config
@@ -22,7 +26,7 @@ type Helper struct {
 	Log    *slog.Logger
 
 	Every   time.Duration // a look without a signal
-	Report  time.Duration // between reports of steps
+	Report  time.Duration // between reports of steps, for all agents at work together
 	Retry   time.Duration // the first pause after a failure
 	Silence time.Duration // see Turn
 	Grace   time.Duration
@@ -33,10 +37,14 @@ type Helper struct {
 	Find func(ctx context.Context, known []Found, full bool) []Found
 
 	agents   []Found
+	offers   map[string]offer // by agent
+	links    []proto.Link     // as the server said last
 	scanned  time.Time
 	looks    chan struct{}
-	job      *job
-	boxes    []*outbox // of earlier turns
+	ends     chan struct{}   // some job is over
+	jobs     map[string]*job // by run
+	working  atomic.Int32    // how many jobs there are, for the reports
+	boxes    []*outbox       // of earlier turns
 	failures int
 }
 
@@ -48,10 +56,7 @@ func NewHelper(home Home, c Config, log *slog.Logger) *Helper {
 		Rescan: 10 * time.Minute,
 	}
 	h.Find = func(ctx context.Context, known []Found, full bool) []Found {
-		c := h.Config
-		if now, err := home.LoadConfig(); err == nil {
-			c.Agents = now.Agents // the person may switch one while the helper works
-		}
+		c := h.settings()
 		if !full && same(known, installed(c)) {
 			return known
 		}
@@ -60,25 +65,38 @@ func NewHelper(home Home, c Config, log *slog.Logger) *Helper {
 	return h
 }
 
-// job is the turn the agent works on now.
-type job struct {
-	run    string
-	turn   int
-	box    *outbox
-	cancel context.CancelFunc
-	done   chan Outcome
+// settings is the config as it is now: the person may change it while the helper works.
+func (h *Helper) settings() Config {
+	c := h.Config
+	if now, err := h.Home.LoadConfig(); err == nil {
+		c.PermissionMode, c.OwnMCPServers, c.Model, c.Agents, c.Projects = now.PermissionMode, now.OwnMCPServers, now.Model, now.Agents, now.Projects
+	}
+	return c
 }
 
-func (h *Helper) look() {
+// job is a turn an agent works on now.
+type job struct {
+	run     string
+	turn    int
+	box     *outbox
+	cancel  context.CancelFunc
+	outcome Outcome
+	done    chan struct{} // closed when outcome is there
+}
+
+func nudge(c chan struct{}) {
 	select {
-	case h.looks <- struct{}{}:
+	case c <- struct{}{}:
 	default: // one is waiting already
 	}
 }
 
+func (h *Helper) look() { nudge(h.looks) }
+
 // Run works until ctx ends or the server says that this computer is no longer connected.
 func (h *Helper) Run(ctx context.Context) error {
-	h.looks = make(chan struct{}, 1)
+	h.looks, h.ends = make(chan struct{}, 1), make(chan struct{}, 1)
+	h.jobs, h.offers = map[string]*job{}, map[string]offer{}
 	for _, run := range h.Home.knownRuns() {
 		if s := h.Home.loadRun(run); s.PID != 0 {
 			if err := EndLeftover(s.PID, run, s.Copy.Root, h.Grace); err != nil {
@@ -92,19 +110,23 @@ func (h *Helper) Run(ctx context.Context) error {
 	h.found(h.Find(ctx, nil, true))
 	h.scanned = time.Now()
 	var scan chan []Found
+	var asked chan map[string]offer
+	askModels := func() {
+		if f := ask(ctx, h.Config.Path, h.agents, h.offers); asked == nil && f != nil {
+			asked = make(chan map[string]offer, 1)
+			go func(said chan<- map[string]offer) { said <- f() }(asked)
+		}
+	}
+	askModels()
 
 	listening, stop := context.WithCancel(ctx)
 	defer stop()
 	go h.listen(listening)
-	defer h.endJob()
+	defer func() { h.endJobs(slices.Collect(maps.Keys(h.jobs))) }()
 	every := time.NewTicker(h.Every)
 	defer every.Stop()
 	h.look()
 	for {
-		var done chan Outcome
-		if h.job != nil {
-			done = h.job.done
-		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -123,18 +145,29 @@ func (h *Helper) Run(ctx context.Context) error {
 			if ctx.Err() == nil && h.found(all) {
 				h.look()
 			}
+			askModels()
+		case said := <-asked:
+			asked = nil
+			if heard(h.offers, said) {
+				h.look()
+			}
 		case <-h.looks:
 			err := h.step(ctx)
 			if errors.Is(err, ErrRevoked) {
 				return err
 			}
 			h.next(err)
-		case o := <-done:
+		case <-h.ends:
 			if ctx.Err() != nil { // the helper ends, not the turn: it goes on after the next start
-				h.job = nil
 				return nil
 			}
-			h.finished(o)
+			for _, j := range h.jobs {
+				select {
+				case <-j.done:
+					h.finished(j)
+				default:
+				}
+			}
 			h.look()
 		}
 	}
@@ -203,46 +236,103 @@ func (h *Helper) step(ctx context.Context) error {
 		}
 		h.boxes = h.boxes[1:]
 	}
-	s, err := h.Client.Sync(ctx, h.Home.knownRuns(), ready(h.agents))
+	s, err := h.sync(ctx)
 	if err != nil {
 		return err
 	}
-	if h.job != nil && (s.Working == nil || *s.Working != h.job.run) {
-		h.Log.Info("stopped", "run", h.job.run)
-		box := h.job.box
-		h.endJob()
+	atWork := s.AtWork()
+	var stopped []string
+	var boxes []*outbox
+	missing := false // the server gave away a run and the answer was lost, or this helper is new
+	for run := range h.jobs {
+		if !slices.Contains(atWork, run) {
+			h.Log.Info("stopped", "run", run)
+			stopped, boxes = append(stopped, run), append(boxes, h.jobs[run].box)
+		}
+	}
+	for _, run := range atWork {
+		missing = missing || h.jobs[run] == nil
+	}
+	h.endJobs(stopped)
+	for _, box := range boxes { // nobody wants to hear it any more
 		box.drop()
 	}
 	for _, run := range s.Ended {
-		if h.job == nil || h.job.run != run {
+		if h.jobs[run] == nil {
 			h.forget(ctx, run)
 		}
 	}
-	if h.job != nil || (s.Working == nil && !s.Claimable) {
+	if !missing && !s.Claimable {
 		return nil
 	}
-	c, err := h.Client.Claim(ctx)
-	if err != nil || c == nil {
-		return err
+	for {
+		c, err := h.Client.Claim(ctx, slices.Sorted(maps.Keys(h.jobs)))
+		if err != nil || c == nil {
+			return err
+		}
+		if h.jobs[c.Run] != nil {
+			return errors.New("the server gave a run that is at work here already")
+		}
+		h.start(ctx, *c)
+		if s.Runs == nil { // an older server: it knows one run and would give it again and again
+			return nil
+		}
 	}
-	h.start(ctx, *c)
-	return nil
 }
 
-// endJob ends the agent and drops what it was doing. The conversation and the copy stay.
-func (h *Helper) endJob() {
-	if h.job == nil {
-		return
+// sync tells the server what is here. Which agents a project may use depends on the projects it names,
+// so when that is news, it hears it before anything is claimed.
+func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
+	settings := h.settings()
+	var told map[string][]string
+	if h.links != nil {
+		told = settings.linkAgents(h.links, h.agents)
 	}
-	h.job.cancel()
-	<-h.job.done
-	h.job = nil
+	for range 3 {
+		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Models: untold(h.offers)}
+		if s, err = h.Client.Sync(ctx, in); err != nil {
+			return s, err
+		}
+		for code := range in.Models {
+			o := h.offers[code]
+			o.told = true
+			h.offers[code] = o
+		}
+		h.links = append([]proto.Link{}, s.Links...)
+		now := settings.linkAgents(h.links, h.agents)
+		if s.Runs == nil || (told != nil && reflect.DeepEqual(told, now)) {
+			break
+		}
+		told = now
+	}
+	return s, nil
+}
+
+// endJobs ends agents. The conversations and the copies stay.
+func (h *Helper) endJobs(runs []string) {
+	for _, run := range runs {
+		h.jobs[run].cancel()
+	}
+	for _, run := range runs {
+		j := h.jobs[run]
+		<-j.done
+		h.drop(run)
+	}
+}
+
+func (h *Helper) drop(run string) {
+	delete(h.jobs, run)
+	h.working.Store(int32(len(h.jobs)))
 }
 
 // forget removes the copy of a run that is over.
 func (h *Helper) forget(ctx context.Context, run string) {
 	s := h.Home.loadRun(run)
-	if s.Copy.Root != "" && !RemoveCopy(ctx, s.Copy) {
+	if s.Copy.Root == "" {
+		// It never had one.
+	} else if gone, err := RemoveCopy(ctx, s.Copy); err != nil {
+		return // the run is still known here, so the next look tries again
+	} else if !gone {
 		h.Log.Info("a finished task left changes that are not committed; its copy stays", "task", s.Key, "folder", s.Copy.Root)
 	}
 	_ = os.Remove(h.Home.runFile(run))
@@ -253,8 +343,9 @@ func (h *Helper) forget(ctx context.Context, run string) {
 func (h *Helper) start(ctx context.Context, c proto.ClaimAnswer) {
 	h.Log.Info("working", "task", c.Task.Key, "run", c.Run, "turn", c.Turn)
 	ctx, cancel := context.WithCancel(ctx)
-	j := &job{run: c.Run, turn: c.Turn, box: h.Home.newOutbox(c.Run, c.Turn), cancel: cancel, done: make(chan Outcome, 1)}
-	h.job = j
+	j := &job{run: c.Run, turn: c.Turn, box: h.Home.newOutbox(c.Run, c.Turn), cancel: cancel, done: make(chan struct{})}
+	h.jobs[c.Run] = j
+	h.working.Store(int32(len(h.jobs)))
 	agents := h.agents
 	go func() {
 		reported := make(chan struct{})
@@ -266,7 +357,9 @@ func (h *Helper) start(ctx context.Context, c proto.ClaimAnswer) {
 		o := h.work(ctx, j, c, agents)
 		close(stop)
 		<-reported
-		j.done <- o
+		j.outcome = o
+		close(j.done)
+		nudge(h.ends)
 	}()
 }
 
@@ -279,7 +372,7 @@ func (h *Helper) report(ctx context.Context, j *job, stop <-chan struct{}) {
 			return
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-time.After(max(wait, h.Report*time.Duration(h.working.Load()))):
 		}
 		if d := j.box.copyOf(); len(d.Steps) == 0 && d.Workdir == "" {
 			continue
@@ -303,7 +396,8 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 	if code == "" {
 		code = "claude"
 	}
-	i := slices.IndexFunc(agents, func(f Found) bool { return f.Code == code && !f.Off })
+	settings := h.settings().In(c.Link.Folder)
+	i := slices.IndexFunc(agents, func(f Found) bool { return f.Code == code && !f.Off && settings.allowed(f.Agent) })
 	if i < 0 {
 		name := code
 		if a, ok := agentOf(code); ok {
@@ -351,7 +445,7 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 		}
 		o = Turn{
 			Agent: agent.Agent, Program: agent.Program, Path: h.Config.Path, Copy: place, Run: c.Run, Conversation: talk,
-			Prompt: prompt(c, s), Instructions: c.Instructions, MCP: access, Config: h.Config, Silence: h.Silence, Grace: h.Grace,
+			Prompt: prompt(c, s), Instructions: c.Instructions, MCP: access, Config: settings, Model: c.Model, Effort: c.Effort, Place: c.Place, Silence: h.Silence, Grace: h.Grace,
 			OnStart: func(pid int) { s.PID = pid; save() },
 			OnOpened: func(conversation string) {
 				if conversation == c.Run {
@@ -383,9 +477,9 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 var conversationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$`)
 
 // finished reports the end of a turn.
-func (h *Helper) finished(o Outcome) {
-	j := h.job
-	h.job = nil
+func (h *Helper) finished(j *job) {
+	o := j.outcome
+	h.drop(j.run)
 	j.cancel()
 	s := h.Home.loadRun(j.run)
 	branch := s.Copy.Branch

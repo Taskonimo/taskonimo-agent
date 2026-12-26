@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
 )
 
 // Agent is one AI agent the helper can start. The server knows it by its code.
@@ -21,6 +23,8 @@ type Agent struct {
 	driver     driver
 	// check says what is missing, as the rest of a sentence that begins with the name; "" when it can work.
 	check func(ctx context.Context, run runner) string
+	// models asks for the models it offers, where it has a command for that.
+	models func(ctx context.Context, run runner) ([]proto.Model, error)
 	// gone matches what it says about a conversation it does not have.
 	gone *regexp.Regexp
 	// Risk: it does everything the model wants on this computer without asking anybody. Such an agent
@@ -57,12 +61,14 @@ var Agents = []Agent{
 		Code: "codex", Name: "Codex", Install: "https://github.com/openai/codex",
 		programs: []string{"codex"},
 		driver:   codex{}, check: checkCodex, gone: regexp.MustCompile(`(?i)no (rollout|saved session|conversation|thread) found|(thread|session|conversation) not found`),
+		models: codexModels,
 	},
 	{
 		Code: "opencode", Name: "OpenCode", Install: "https://opencode.ai",
 		programs: []string{"opencode"}, places: []string{"~/.opencode/bin"},
 		driver: acp{args: []string{"acp"}}, // works without an account
 		Risk:   "runs every command without asking, unless its own settings say otherwise",
+		models: openCodeModels,
 	},
 	{
 		Code: "antigravity", Name: "Antigravity", Install: "https://antigravity.google",
@@ -71,6 +77,7 @@ var Agents = []Agent{
 		driver:    acp{args: []string{"acp", "--process-per-session"}, mode: "auto", must: true},
 		check:     signedIn("agy login", "login", "--status"),
 		Unguarded: "runs every command without asking where its Auto mode is not available",
+		models:    antigravityModels,
 	},
 	{
 		Code: "grok", Name: "Grok", Install: "https://x.ai/cli",
@@ -82,13 +89,15 @@ var Agents = []Agent{
 			}
 			return ""
 		},
+		models: grokModels,
 	},
 	{
 		Code: "kiro", Name: "Kiro", Install: "https://kiro.dev/docs/cli",
 		programs: []string{"kiro-cli"},
-		driver:   acp{args: []string{"acp"}, allow: true},
+		driver:   acp{args: []string{"acp"}, allow: true, efforts: kiroEfforts},
 		check:    signedIn("kiro-cli login", "whoami"),
 		Risk:     "has nobody to ask here, so everything it asks for would be allowed",
+		models:   kiroModels,
 	},
 	{
 		Code: "muse", Name: "Muse Code", Install: "https://dev.meta.ai/docs/muse-code",
@@ -166,11 +175,38 @@ func (c Config) allowed(a Agent) bool {
 	return a.Risk == ""
 }
 
+// allowedSomewhere: on the whole computer or for one of its projects.
+func (c Config) allowedSomewhere(a Agent) bool {
+	for folder := range c.Projects {
+		if c.In(folder).allowed(a) {
+			return true
+		}
+	}
+	return c.allowed(a)
+}
+
+// linkAgents are the agents each project may use, where that is not every one that is ready.
+func (c Config) linkAgents(links []proto.Link, all []Found) map[string][]string {
+	differ := map[string][]string{}
+	for _, l := range links {
+		own := []string{}
+		for _, f := range all {
+			if f.Ready() && c.In(l.Folder).allowed(f.Agent) {
+				own = append(own, f.Code)
+			}
+		}
+		if len(own) < len(ready(all)) {
+			differ[l.ID] = own
+		}
+	}
+	return differ
+}
+
 // Found is an agent that is installed on this computer.
 type Found struct {
 	Agent
 	Program string
-	Off     bool   // the person has to switch it on
+	Off     bool   // no project here may use it: the person has to switch it on
 	Missing string // what it needs before it can work, "" for nothing
 }
 
@@ -181,7 +217,7 @@ func (f Found) Ready() bool { return !f.Off && f.Missing == "" }
 func installed(c Config) (all []Found) {
 	for _, a := range Agents {
 		if file := a.find(c.Path); file != "" {
-			all = append(all, Found{Agent: a, Program: file, Off: !c.allowed(a)})
+			all = append(all, Found{Agent: a, Program: file, Off: !c.allowedSomewhere(a)})
 		}
 	}
 	return all

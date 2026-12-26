@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -79,7 +80,7 @@ func (s Setup) Connect(ctx context.Context, server string) error {
 	client := NewClient(server, c.Token)
 	var links []proto.Link
 	if c.Token != "" {
-		answer, err := client.Sync(ctx, nil, ready(agents))
+		answer, err := client.Sync(ctx, proto.SyncRequest{Agents: ready(agents)})
 		switch {
 		case errors.Is(err, ErrRevoked):
 			c.Token, client.Token = "", "" // disconnected on the page: connect anew
@@ -133,7 +134,7 @@ func (s Setup) Connect(ctx context.Context, server string) error {
 	if err := s.Home.SaveConfig(c); err != nil {
 		return err
 	}
-	if answer, err := NewClient(server, c.Token).Sync(ctx, nil, ready(agents)); err == nil {
+	if answer, err := NewClient(server, c.Token).Sync(ctx, proto.SyncRequest{Agents: ready(agents)}); err == nil {
 		links = answer.Links
 	}
 	return s.start(ctx, links)
@@ -170,8 +171,9 @@ func (s Setup) tell(agents []Found) {
 	}
 }
 
-// Switch lets one agent do tasks on this computer, or no longer. A working helper notices it.
-func (s Setup) Switch(code string, on bool) error {
+// Switch lets one agent do tasks on this computer, or no longer; with project, only those of the project
+// in this folder. A working helper notices it.
+func (s Setup) Switch(ctx context.Context, code string, on, project bool) error {
 	a, ok := agentOf(code)
 	if !ok {
 		codes := make([]string, 0, len(Agents))
@@ -184,24 +186,90 @@ func (s Setup) Switch(code string, on bool) error {
 	if err != nil {
 		return err
 	}
-	if c.Agents == nil {
-		c.Agents = map[string]AgentConfig{}
+	where, option := "on this computer", ""
+	if project {
+		folder, err := s.connected(ctx, c)
+		if err != nil {
+			return err
+		}
+		where, option = "for the project in "+printable(folder), " --project"
+		p := c.Projects[folder]
+		if p.Agents == nil {
+			p.Agents = map[string]AgentConfig{}
+		}
+		p.Agents[a.Code] = AgentConfig{Enabled: &on}
+		if c.Projects == nil {
+			c.Projects = map[string]ProjectConfig{}
+		}
+		c.Projects[folder] = p
+	} else {
+		if c.Agents == nil {
+			c.Agents = map[string]AgentConfig{}
+		}
+		c.Agents[a.Code] = AgentConfig{Enabled: &on}
 	}
-	c.Agents[a.Code] = AgentConfig{Enabled: &on}
 	if err := s.Home.SaveConfig(c); err != nil {
 		return err
 	}
-	switch {
+	switch risk := a.Risk + a.Unguarded; { // an agent has one of them at most
 	case !on:
-		s.say("%s gets no more tasks on this computer.", a.Name)
-	case a.Risk != "":
-		s.say("%s may do your tasks on this computer. Remember: it %s, also when a task or a page it reads tells it to.\nTo take this back, run: %s disable %s", a.Name, a.Risk, s.command(), a.Code)
-	case a.Unguarded != "":
-		s.say("%s may do your tasks on this computer. Remember: it %s, also when a task or a page it reads tells it to.\nTo take this back, run: %s disable %s", a.Name, a.Unguarded, s.command(), a.Code)
+		s.say("%s gets no more tasks %s.", a.Name, where)
+	case risk != "":
+		s.say("%s may do your tasks %s. Remember: it %s, also when a task or a page it reads tells it to.\nTo take this back, run: %s disable %s%s", a.Name, where, risk, s.command(), a.Code, option)
 	default:
-		s.say("%s may do your tasks on this computer.", a.Name)
+		s.say("%s may do your tasks %s.", a.Name, where)
 	}
 	return nil
+}
+
+// connected is the folder of the connected project this command was started in.
+func (s Setup) connected(ctx context.Context, c Config) (string, error) {
+	folder, problem := projectFolder(ctx, s.Home, s.Folder)
+	if problem != "" {
+		return "", s.refuse("%s", problem)
+	}
+	if _, ok := c.Projects[folder]; ok { // so that an agent can be switched off without a connection too
+		return folder, nil
+	}
+	if c.Token == "" {
+		return "", s.refuse("This computer is not connected to Taskonimo.")
+	}
+	answer, err := NewClient(c.Server, c.Token).Sync(ctx, proto.SyncRequest{Agents: ready(Scan(ctx, c))})
+	if err != nil {
+		if errors.Is(err, ErrRevoked) {
+			return "", s.refuse("This computer is no longer connected to %s. Connect it again from the page \"AI agents\".", c.Server)
+		}
+		return "", s.refuse("%s", explain(err))
+	}
+	if !slices.ContainsFunc(answer.Links, func(l proto.Link) bool { return l.Folder == folder }) {
+		s.say("This folder is not connected: %s\nRun the command in the folder of one of these projects:", printable(folder))
+		for _, l := range answer.Links {
+			s.say("    %s — %s", printable(l.Project.Name), printable(l.Folder))
+		}
+		return "", ErrTold
+	}
+	return folder, nil
+}
+
+// differences tells what the settings of a project change, "" for nothing.
+func (c Config) differences(folder string) string {
+	p := c.Projects[folder]
+	var all []string
+	if p.PermissionMode != "" {
+		all = append(all, "permission mode "+p.PermissionMode)
+	}
+	if p.Model != nil {
+		all = append(all, "model of Claude Code: "+cmp.Or(*p.Model, "its own choice"))
+	}
+	if p.OwnMCPServers != nil {
+		all = append(all, map[bool]string{true: "with your own MCP servers", false: "without your own MCP servers"}[*p.OwnMCPServers])
+	}
+	for _, a := range Agents {
+		if on := p.Agents[a.Code].Enabled; on != nil {
+			all = append(all, a.Name+map[bool]string{true: " on", false: " off"}[*on])
+		}
+	}
+	return printable(strings.Join(all, ", "))
 }
 
 func (s Setup) wait(ctx context.Context, client *Client, ask proto.ConnectAnswer) (token string, err error) {
@@ -307,7 +375,7 @@ func (s Setup) Status(ctx context.Context) error {
 		return s.refuse("This computer is not connected to Taskonimo.")
 	}
 	agents := Scan(ctx, c)
-	answer, err := NewClient(c.Server, c.Token).Sync(ctx, nil, ready(agents))
+	answer, err := NewClient(c.Server, c.Token).Sync(ctx, proto.SyncRequest{Agents: ready(agents)})
 	switch {
 	case errors.Is(err, ErrRevoked):
 		return s.refuse("This computer is no longer connected to %s. Connect it again from the page \"AI agents\".", c.Server)
@@ -325,9 +393,16 @@ func (s Setup) Status(ctx context.Context) error {
 	}
 	for _, l := range answer.Links {
 		s.say("    %s — %s", printable(l.Project.Name), printable(l.Folder))
+		if own := c.differences(l.Folder); own != "" {
+			s.say("        only here: %s", own)
+		}
 	}
-	if answer.Working != nil {
-		s.say("Working now: %s", printable(s.Home.loadRun(*answer.Working).Key))
+	var keys []string
+	for _, run := range answer.AtWork() {
+		keys = append(keys, printable(cmp.Or(s.Home.loadRun(run).Key, "a task that is about to begin")))
+	}
+	if len(keys) > 0 {
+		s.say("Working now: %s", strings.Join(keys, ", "))
 	} else {
 		s.say("No task at the moment.")
 	}

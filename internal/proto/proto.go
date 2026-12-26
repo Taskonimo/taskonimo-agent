@@ -44,7 +44,18 @@ type PollAnswer struct {
 type SyncRequest struct {
 	HelperVersion string   `json:"helperVersion"`
 	Known         []string `json:"known"`
-	Agents        []string `json:"agents"` // codes of the agents that can work here; never null: that means Claude Code
+	Agents        []string `json:"agents"`   // codes of the agents that can work here; never null: that means Claude Code
+	Parallel      bool     `json:"parallel"` // this helper works on several runs and passes on model and effort
+	// LinkAgents are the agents allowed for a project, by link, where they are not all of Agents. Absent:
+	// nothing changed; empty: there is no such project.
+	LinkAgents map[string][]string `json:"linkAgents,omitzero"`
+	// Models is what an agent offers, by its code, when it changed.
+	Models map[string][]Model `json:"models,omitempty"`
+}
+
+type Model struct {
+	ID      string   `json:"id"`
+	Efforts []string `json:"efforts"` // its reasoning levels, where the agent tells them
 }
 
 type SyncAnswer struct {
@@ -54,8 +65,17 @@ type SyncAnswer struct {
 	} `json:"computer"`
 	Links     []Link   `json:"links"`
 	Working   *string  `json:"working"`
+	Runs      []string `json:"runs"` // all runs at work here; null from a server that knows only one
 	Ended     []string `json:"ended"`
 	Claimable bool     `json:"claimable"`
+}
+
+// AtWork are the runs this computer should be working on.
+func (s SyncAnswer) AtWork() []string {
+	if s.Runs == nil && s.Working != nil {
+		return []string{*s.Working}
+	}
+	return s.Runs
 }
 
 type Link struct {
@@ -68,11 +88,16 @@ type Link struct {
 	} `json:"project"`
 }
 
+type ClaimRequest struct {
+	Have []string `json:"have"` // the runs the helper works on now
+}
+
 type ClaimAnswer struct {
 	Run   string `json:"run"`
 	Turn  int    `json:"turn"`
 	First bool   `json:"first"`
 	Agent string `json:"agent"` // absent from an older server: Claude Code
+	Place int    `json:"place"` // its number among the runs at work here, from 1; 0 from an older server
 	Task  struct {
 		Key   string `json:"key"`
 		Title string `json:"title"`
@@ -84,6 +109,8 @@ type ClaimAnswer struct {
 	Messages     []string `json:"messages"`
 	Brief        string   `json:"brief"`
 	Instructions string   `json:"instructions"`
+	Model        string   `json:"model,omitempty"` // what the role of the run names
+	Effort       string   `json:"effort,omitempty"`
 	MCP          struct {
 		URL   string `json:"url"`
 		Token string `json:"token"`

@@ -49,6 +49,16 @@ func fakeACP(traits []string) {
 		in.Scan()
 		_, _ = fmt.Fprintln(log, in.Text())
 	}
+	// choices are the options of a session: the levels depend on the model, and the models are in a group.
+	chosen := "small"
+	choices := func(model, level string) string {
+		levels := `{"value":"low"}`
+		if model == "big" {
+			levels += `,{"value":"max"}`
+		}
+		return `"configOptions":[{"id":"model","category":"model","currentValue":"` + model + `","options":[{"group":"g","options":[{"value":"small"},{"value":"big"}]}]},` +
+			`{"id":"think","category":"thought_level","currentValue":"` + level + `","options":[` + levels + `]}]`
+	}
 	for in.Scan() {
 		_, _ = fmt.Fprintln(log, in.Text())
 		var m struct {
@@ -75,6 +85,10 @@ func fakeACP(traits []string) {
 				update(`"sessionUpdate":"tool_call","toolCallId":"old","kind":"execute","status":"completed"`)
 			}
 			switch {
+			case is("choice"):
+				answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"auto"}]},` + choices("small", "low") + `}`)
+			case is("list"):
+				answer(`{"sessionId":"ses_1","models":{"currentModelId":"auto","availableModels":[{"modelId":"auto"},{"modelId":"glm-5"}]}}`)
 			case is("noauto"):
 				answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}`)
 			case is("inauto"):
@@ -84,7 +98,34 @@ func fakeACP(traits []string) {
 			default:
 				answer(`{"sessionId":"ses_1","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}}`)
 			}
-		case "session/set_mode", "session/set_config_option":
+		case "session/set_config_option":
+			var set struct {
+				Params struct {
+					Config string `json:"configId"`
+					Value  string `json:"value"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(in.Bytes(), &set)
+			model, level := set.Params.Value, set.Params.Value
+			known := model == "small" || model == "big"
+			if set.Params.Config == "think" {
+				model = chosen
+				known = level == "low" || (level == "max" && model == "big")
+			} else {
+				level = "low"
+			}
+			switch {
+			case !is("choice"):
+				answer(`{}`)
+			case known:
+				chosen = model
+				answer(`{` + choices(model, level) + `}`)
+			case is("yes"):
+				answer(`{` + choices(chosen, "low") + `}`)
+			default:
+				send(`"id":%d,"error":{"code":-32602,"message":"Invalid params"}`, m.ID)
+			}
+		case "session/set_mode", "session/set_model":
 			answer(`{}`)
 		case "session/prompt":
 			switch {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -48,6 +49,38 @@ type Config struct {
 	Model          string `json:"model"`
 
 	Agents map[string]AgentConfig `json:"agents,omitempty"`
+
+	Projects map[string]ProjectConfig `json:"projects,omitempty"` // by the folder that was connected
+}
+
+// ProjectConfig is what differs for one project. What is missing here is as on the whole computer.
+type ProjectConfig struct {
+	PermissionMode string                 `json:"permissionMode,omitempty"`
+	OwnMCPServers  *bool                  `json:"ownMcpServers,omitempty"`
+	Model          *string                `json:"model,omitempty"`
+	Agents         map[string]AgentConfig `json:"agents,omitempty"`
+}
+
+// In is the config that counts for the project in a folder.
+func (c Config) In(folder string) Config {
+	p, ok := c.Projects[folder]
+	if !ok {
+		return c
+	}
+	if p.PermissionMode != "" {
+		c.PermissionMode = p.PermissionMode
+	}
+	if p.OwnMCPServers != nil {
+		c.OwnMCPServers = *p.OwnMCPServers
+	}
+	if p.Model != nil {
+		c.Model = *p.Model
+	}
+	agents := map[string]AgentConfig{}
+	maps.Copy(agents, c.Agents)
+	maps.Copy(agents, p.Agents)
+	c.Agents = agents
+	return c
 }
 
 // LoadConfig answers an empty config with the defaults when there is none yet.
