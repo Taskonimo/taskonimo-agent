@@ -56,7 +56,7 @@ several, you choose one in the task. A newly installed or signed-in agent appear
 | Codex | `codex` | in its sandbox; its automatic review decides about what needs more |
 | Antigravity | `antigravity` | in its `auto` mode; what it still asks about is refused, except files in the copy of the project and the tools of Taskonimo. Where that mode is not available (it needs Antigravity's sandbox and an account that has it), a task fails and says so, unless you `enable` it: then it runs every command without asking |
 | Grok | `grok` | in its `auto` permission mode; what it still asks about is refused as with Antigravity |
-| Muse Code | `muse` | what it asks about is refused as with Antigravity |
+| Muse Code | `muse` | its automatic review decides; what it still asks about is refused as with Antigravity. The folder of the task is trusted, so the skills, rules and MCP servers of the project are used. An MCP server named `taskonimo` in its own settings has to go first |
 | OpenCode | `opencode` | **off until you enable it**: it runs every command without asking |
 | Kiro | `kiro` | **off until you enable it**: everything it asks about is allowed, because it cannot work otherwise |
 

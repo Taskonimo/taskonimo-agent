@@ -63,6 +63,9 @@ func fakeACP(traits []string) {
 			case is("signedout"):
 				send(`"id":%d,"error":{"code":-32000,"message":"Authentication required"}`, m.ID)
 				continue
+			case is("conflict"):
+				send(`"id":%d,"error":{"code":-32030,"message":"the Muse host turned the request down: session MCP server name conflicts with a host or plugin server"}`, m.ID)
+				continue
 			case is("lost") && m.Method != "session/new":
 				send(`"id":%d,"error":{"code":-32002,"message":"Session not found"}`, m.ID)
 				continue
@@ -258,6 +261,7 @@ func TestACPOutcomes(t *testing.T) {
 	for traits, want := range map[string]Outcome{
 		"signedout": {Status: "failed", Failure: "not_signed_in", Detail: "Fake is not signed in on this computer."},
 		"limited":   {Status: "failed", Failure: "usage_limit", Detail: "Internal error You have hit your usage limit"},
+		"conflict":  {Status: "failed", Failure: "agent_error", Detail: "Fake has an MCP server of its own with the name taskonimo, so it cannot get the tools of this task. Remove that server from the settings of Fake on this computer or give it another name."},
 		"nohttp":    {Status: "failed", Failure: "agent_error", Detail: "This version of Fake cannot use the tools of Taskonimo. Update it."},
 		"refuses":   {Status: "failed", Failure: "agent_error", Detail: "Fake ended its turn early: refusal"},
 		"prose":     {Status: "waiting", Message: "I am not sure what to do."},

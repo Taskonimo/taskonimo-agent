@@ -93,7 +93,8 @@ var Agents = []Agent{
 	{
 		Code: "muse", Name: "Muse Code", Install: "https://dev.meta.ai/docs/muse-code",
 		programs: []string{"muse"},
-		driver:   acp{args: []string{"acp"}, env: []string{"MUSE_EXPERIMENTAL_ACP=on"}},
+		// In a folder it does not trust it starts no MCP server, also not ours, and does not say so.
+		driver: acp{args: []string{"acp", "--trust-workspace"}, env: []string{"MUSE_EXPERIMENTAL_ACP=on"}},
 	},
 }
 

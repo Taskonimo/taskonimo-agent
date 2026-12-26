@@ -149,6 +149,11 @@ func (c *acpTalk) turn() {
 		Options []acpOption `json:"configOptions"`
 	}
 	if !c.call(method, place, &session) {
+		if strings.Contains(c.s.said, "MCP server name conflicts") { // Muse Code
+			c.fail("%[1]s has an MCP server of its own with the name taskonimo, so it cannot get the tools of this task. "+
+				"Remove that server from the settings of %[1]s on this computer or give it another name.", c.t.Agent.Name)
+			return
+		}
 		c.s.lost = c.t.Conversation != "" && !c.s.signedOut && acpLost.MatchString(c.s.said)
 		return
 	}
