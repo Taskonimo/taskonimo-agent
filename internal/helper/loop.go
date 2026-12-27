@@ -340,15 +340,18 @@ func (h *Helper) drop(run string) {
 
 // forget removes the copy of a run that is over; the copy of a chain goes with its last run.
 func (h *Helper) forget(ctx context.Context, run string) {
-	s := h.Home.loadRun(run)
+	s, handed := h.Home.loadRun(run), ""
+	if s.Chain != "" && wasHanded(ctx, s.Copy.Folder, s.Chain) {
+		handed = s.Chain
+	}
 	if s.Copy.Root == "" || h.Home.sharesCopy(s) {
 		// It never had one, or another run needs it.
-	} else if gone, err := RemoveCopy(ctx, s.Copy); err != nil {
+	} else if gone, err := RemoveCopy(ctx, s.Copy, handed); err != nil {
 		return // the run is still known here, so the next look tries again
 	} else if !gone {
 		h.Log.Info("a finished task left changes that are not committed; its copy stays", "task", s.Key, "folder", s.Copy.Root)
 	}
-	if s.Handed && s.Copy.Folder != "" && !h.Home.sharesCopy(s) {
+	if handed != "" && !h.Home.sharesCopy(s) {
 		go forgetCode(context.WithoutCancel(ctx), s.Copy.Folder, s.Chain)
 	}
 	_ = os.Remove(h.Home.runFile(run))
@@ -519,7 +522,6 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 	}
 	o.Log = ""
 	if c.Chain != nil && c.Chain.Carry && s.Turn == c.Turn && o.Status != proto.Later && ctx.Err() == nil {
-		s.Handed = true
 		if o.Code, err = place.HandOver(ctx, c.Chain.ID); err != nil {
 			h.Log.Warn("the code was not handed over", "task", c.Task.Key, "error", err)
 			o.Code, o.CodeFailure = "", cut(err.Error(), proto.MaxFailure)

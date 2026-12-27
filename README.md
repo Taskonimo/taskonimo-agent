@@ -103,10 +103,30 @@ createdb "test_${TASKONIMO_PLACE:-0}"
 
 ## Chains
 
-A chain in Taskonimo takes a task through several stages, for example develop, review and pull request. All stages of a
-task work one after the other in the same copy of the project and on the same branch, so a reviewer sees also what is not
-committed. The copy goes when the whole chain is done. When it is gone earlier, for example because you deleted it, the next
-stage fails instead of starting without the work so far.
+A chain in Taskonimo takes a task through several stages, for example develop, review and pull request. The stages work one
+after the other on the same branch, and each sees also what the one before did not commit. On one computer they share one
+copy of the project, which goes when the whole chain is done. When it is gone earlier, for example because you deleted it,
+the next stage fails instead of starting without the work so far.
+
+### Stages on different computers
+
+A stage can work on another computer, for example the developer on a strong one and the reviewer on a small one. The code
+goes through the Git remote of your project: `origin`, or the first one when there is no `origin`. Both computers must reach
+it, and each computer that hands code over must be allowed to push. Taskonimo never gets the code or your access to it.
+
+- At the end of a stage the program pushes one commit to `refs/taskonimo/chains/…`. It holds the files as they are, also
+  what is not committed, but not what Git ignores. It is no branch: a list of branches or pull requests does not show it. Who
+  can read the repository can fetch it. The hooks of your project do not run for this push. When the chain is
+  done, the program deletes the ref.
+- Before a stage it fetches that commit, and puts the files and the branch of the copy where they were on the other computer.
+  Your own folder and your branches stay as they are.
+- What stood in the copy and was not handed over is kept in this repository, under `refs/taskonimo/kept/…`.
+- When the chain is done, the copy goes also with uncommitted files that were handed over: they stay in the commit of
+  `refs/taskonimo/chains/…` in this repository. A copy you changed by hand after that stays.
+- Files that Git ignores do not travel. Each computer uses its own, such as `.env`.
+- When the code cannot be pushed or fetched, the stage fails and says what Git said. "Try again" repeats it.
+
+A project without a remote keeps all stages of a chain on one computer.
 
 An agent that waits for something, such as the checks of a pull request, can end its turn and name a time. Its place is
 free until then, and the program starts it again in the same conversation. How it looks at the checks is up to the agent

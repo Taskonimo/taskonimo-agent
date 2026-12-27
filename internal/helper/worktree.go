@@ -239,9 +239,10 @@ func copyFile(from, to string) error {
 	return errors.Join(err, out.Close())
 }
 
-// RemoveCopy removes a copy that holds nothing uncommitted; its branch always stays. It says whether
+// RemoveCopy removes a copy that holds nothing uncommitted; its branch always stays. handed names the chain
+// for which this copy was handed over, "" for none: what was handed over is in a commit. It says whether
 // the copy is gone. It does not wait for its turn: errBusy means that it has to be tried later.
-func RemoveCopy(ctx context.Context, c Copy) (gone bool, err error) {
+func RemoveCopy(ctx context.Context, c Copy, handed string) (gone bool, err error) {
 	if turn, err := repository(ctx, c.Folder); err == nil { // else the project is gone, and git says so below
 		select {
 		case turn <- struct{}{}:
@@ -250,13 +251,19 @@ func RemoveCopy(ctx context.Context, c Copy) (gone bool, err error) {
 			return false, errBusy
 		}
 	}
-	return removeCopy(ctx, c), nil
+	return removeCopy(ctx, c, handed), nil
 }
 
-func removeCopy(ctx context.Context, c Copy) bool {
+func removeCopy(ctx context.Context, c Copy, handed string) bool {
 	if _, err := os.Stat(c.Root); errors.Is(err, fs.ErrNotExist) {
 		_, _ = git(ctx, c.Folder, "worktree", "prune")
 		return true
+	}
+	if handed != "" {
+		if now, err := c.snapshot(ctx); err == nil && c.isHanded(ctx, handed, now) {
+			_, err = git(ctx, c.Folder, "worktree", "remove", "--force", c.Root)
+			return err == nil
+		}
 	}
 	dirty, err := git(ctx, c.Root, "status", "--porcelain")
 	if err != nil || dirty != "" {

@@ -271,16 +271,28 @@ func (c Copy) keep(ctx context.Context, chain string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	state := func(commit string) string {
-		s, _ := git(ctx, c.Root, "show", "--no-patch", "--format=%T %P", commit)
-		return s
-	}
-	if last, err := git(ctx, c.Root, "rev-parse", "--verify", "--quiet", handedRef(chain)); err == nil && state(last) == state(now) {
+	if c.isHanded(ctx, chain, now) {
 		return "", nil
 	}
 	ref := "refs/taskonimo/kept/" + chain[:8] + "-" + time.Now().Format("20060102-150405")
 	_, err = git(ctx, c.Root, "update-ref", ref, now)
 	return ref, err
+}
+
+// wasHanded tells whether code of the chain left this computer or came to it.
+func wasHanded(ctx context.Context, folder, chain string) bool {
+	_, err := git(ctx, folder, "rev-parse", "--verify", "--quiet", handedRef(chain))
+	return folder != "" && err == nil
+}
+
+// isHanded tells whether a snapshot is what was handed over or taken last. The ref to it stays in this repository.
+func (c Copy) isHanded(ctx context.Context, chain, snapshot string) bool {
+	state := func(commit string) string {
+		s, _ := git(ctx, c.Root, "show", "--no-patch", "--format=%T %P", commit)
+		return s
+	}
+	last, err := git(ctx, c.Root, "rev-parse", "--verify", "--quiet", handedRef(chain))
+	return err == nil && state(last) != "" && state(last) == state(snapshot)
 }
 
 // forgetCode removes the code of a chain that is over from the remote. Every computer that handed some over

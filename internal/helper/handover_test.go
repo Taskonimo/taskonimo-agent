@@ -251,6 +251,38 @@ func TestNothingIsLost(t *testing.T) {
 	}
 }
 
+// TestCopyOfAChainGoes: what was handed over is in a commit here, so the copy goes with it; what came after does not.
+func TestCopyOfAChainGoes(t *testing.T) {
+	_, sites := newSites(t, "strong")
+	s, ctx := sites[0], context.Background()
+	c := s.prepare(t, "WEB-1", runA)
+	sh(t, c.Root, `echo two > a.txt; echo new > new.txt`)
+	if wasHanded(ctx, s.folder, chainA) {
+		t.Error("nothing was handed over yet")
+	}
+	if gone, err := RemoveCopy(ctx, c, chainA); gone || err != nil {
+		t.Fatalf("before: %v, %v", gone, err)
+	}
+	commit := handOver(t, c)
+	sh(t, c.Root, `echo mine > mine.txt`)
+	if gone, err := RemoveCopy(ctx, c, chainA); gone || err != nil {
+		t.Fatalf("changed by hand: %v, %v", gone, err)
+	}
+	sh(t, c.Root, `rm mine.txt`)
+	if gone, err := RemoveCopy(ctx, c, ""); gone || err != nil {
+		t.Fatalf("not known as handed over: %v, %v", gone, err)
+	}
+	if gone, err := RemoveCopy(ctx, c, chainA); !gone || err != nil {
+		t.Fatalf("%v, %v", gone, err)
+	}
+	if _, err := os.Stat(c.Root); !errors.Is(err, os.ErrNotExist) || !wasHanded(ctx, s.folder, chainA) {
+		t.Errorf("the copy: %v", err)
+	}
+	if got := sh(t, s.folder, `git show `+commit+`:new.txt; git rev-parse `+handedRef(chainA)); got != "new\n"+commit {
+		t.Errorf("kept: %s", got)
+	}
+}
+
 // TestUnfinishedMerge: conflicts and a rebase that an agent left do not stop the way of the code.
 func TestUnfinishedMerge(t *testing.T) {
 	_, sites := newSites(t, "strong", "weak")
