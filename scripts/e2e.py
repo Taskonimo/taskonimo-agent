@@ -28,6 +28,19 @@ def end(**answer): say(type="result", subtype="success", is_error=False, result=
 say(type="system", subtype="init")
 if "--model" in args and value("--model") == "no-such":
     say(type="result", subtype="success", is_error=True, result="There's an issue with the selected model (no-such). It may not exist or you may not have access to it."); sys.exit(1)
+if "your stage of the Taskonimo task" in prompt or "From the stage" in prompt or "You were waiting" in prompt:
+    work = pathlib.Path("stage.txt")  # never committed: only one copy for all stages shows it to the next one
+    if "Too short." in prompt:
+        work.write_text(work.read_text() + "longer\n"); end(status="done", message="Longer.")
+    if "Report of the first" in prompt or "Longer." in prompt:
+        if work.read_text() != "first\nlonger\n":
+            end(status="send_back", message="Too short.")
+        end(status="later", message="CI is running", wake_in_minutes=1)
+    if "You were waiting" in prompt:
+        subprocess.run("git add stage.txt && git -c user.name=T -c user.email=t@example.com commit -qm stage", shell=True, check=True)
+        end(status="done", message="CI is green.")
+    work.write_text("first\n")
+    end(status="done", message="Report of the first")
 if "WAIT" in prompt:  # until the test lets it go
     while not (pathlib.Path(__file__).parent / ("go-" + value("--session-id"))).exists():
         time.sleep(0.05)
@@ -158,10 +171,10 @@ def start():
     return subprocess.Popen([AGENT, "run"], env=ENV, start_new_session=True)
 
 
-def give(title, agent="claude", role=None):  # said each time: Taskonimo remembers the last one
+def give(title, agent="claude", role=None, chain=None):  # said each time: Taskonimo remembers the last one
     task = me("POST", f"/api/organizations/{org}/projects/{project}/tasks", {"title": title})
     path = f"/api/organizations/{org}/tasks/{task['id']}/agent"
-    run = me("POST", path + "/runs", {"computerId": None, "roleId": role} if role else {"computerId": None, "agent": agent})["id"]
+    run = me("POST", path + "/runs", {"computerId": None, "chainId": chain} if chain else {"computerId": None, "roleId": role} if role else {"computerId": None, "agent": agent})["id"]
     return run, lambda: me("GET", path)["runs"][0]
 
 
@@ -242,6 +255,28 @@ try:
         go(run)
     for now in (now_b, now_c, now_d, now_e):
         until("all of them end", lambda: now()["state"], "ready")
+
+    coder, checker = new_role("Coder", "claude", None, None, 1), new_role("Checker", "claude", None, None, 1)
+    stage = lambda name, role, back=None: {"kind": "agent" if role else "person", "name": name, "instructions": f"Do {name}.", "roleId": role, "mayMerge": False, "backTo": back}
+    chain = me("POST", "/api/me/agent-chains", {"name": "Shop way", "maxReturns": 3, "stages": [stage("Code", coder), stage("Check", checker, 1), stage("Merge", None, 1)]})["id"]
+    first, now = give("Go through stages", chain=chain)
+    until("a chain goes by itself up to the wait for CI", lambda: now()["wakeAt"] is not None, True, 40)
+    runs = lambda: me("GET", f"/api/organizations/{org}/tasks/{now()['taskId']}/agent")["runs"]
+    check("it stands at the second stage, sent back once", (now()["chain"]["position"], now()["chain"]["returns"], len(runs())), (2, 1, 3))
+    places_of = {t["cwd"] for r in runs() for t in talk(r["id"])}
+    check("all its stages worked in one copy", len(places_of), 1)
+    check("the first stage went on in its conversation", [t["resume"] for t in talk(first)], [False, True])
+    sleeper = now()["id"]
+    f, now_f = give("WAIT beside", role=checker)
+    until("a run that waits takes no place", lambda: len(talk(f)), 1)
+    go(f)
+    until("the other one ends", lambda: now_f()["state"], "ready")
+    until("it goes on by itself when its time has come", lambda: now()["state"], "ready", 100)
+    check("in the same conversation, at the person's stage", (now()["id"], [t["resume"] for t in talk(sleeper)], now()["chain"]["position"]), (sleeper, [False, True], 3))
+    copy = places_of.pop()
+    check("the copy is still there", os.path.exists(copy))
+    act(sleeper, "close")
+    until("and goes with the whole chain", lambda: os.path.exists(copy), False)
 
     for model, effort, why in (("no-such", None, "model_unavailable"), (None, "huge", "effort_unavailable")):
         run, now = give("Impossible", role=new_role(why, "claude", model, effort, 1))
