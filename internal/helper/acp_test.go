@@ -117,6 +117,9 @@ func fakeACP(traits []string) {
 			switch {
 			case is("broken"):
 				send(`"id":%d,"error":{"code":-32603,"message":"Internal error"}`, m.ID)
+			case is("any"):
+				chosen = model
+				answer(`{` + choices(model, level) + `}`)
 			case is("nolimit"):
 				send(`"id":%d,"error":{"code":-32603,"message":"You have hit your usage limit"}`, m.ID)
 			case !is("choice"):
@@ -133,6 +136,9 @@ func fakeACP(traits []string) {
 			answer(`{}`)
 		case "session/prompt":
 			switch {
+			case is("nomodel"):
+				send(`"id":%d,"error":{"code":-32000,"message":"The model 'big' is not available. Please select a different model."}`, m.ID)
+				continue
 			case is("limited"):
 				send(`"id":%d,"error":{"code":-32603,"message":"Internal error","data":{"details":"You have hit your usage limit"}}`, m.ID)
 				continue

@@ -229,6 +229,8 @@ func TestACPChoice(t *testing.T) {
 		{kiro, "list", "", "nope", noEffort, "nope", "", "initialize"},
 		{acp{}, "choice broken", "big", "", "agent_error", "Internal error", "", "session/prompt"}, // it has it, and could not
 		{acp{}, "choice broken", "nope", "", noModel, "nope", "", "session/prompt"},
+		{acp{}, "choice any", "nope", "", noModel, "nope", "", "session/prompt"}, // it says yes and takes the name
+		{acp{}, "choice nomodel", "big", "", noModel, "big", "session/prompt", ""},
 		{acp{}, "choice nolimit", "nope", "", "usage_limit", "You have hit your usage limit", "", "session/prompt"},
 		{acp{}, "choice signedout", "big", "", "not_signed_in", "Fake is not signed in on this computer.", "", "session/prompt"},
 	} {

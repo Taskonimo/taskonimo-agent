@@ -239,8 +239,8 @@ func (o acpOption) is(value string) bool {
 	return json.Unmarshal(o.Now, &now) == nil && now == value
 }
 
-// offers: the value is one the agent named itself. They may stand in groups.
-func (o acpOption) offers(value string) bool {
+// values are those the agent offers itself. They may stand in groups.
+func (o acpOption) values() (found []string) {
 	var all []struct {
 		Value   string `json:"value"`
 		Options []struct {
@@ -249,17 +249,17 @@ func (o acpOption) offers(value string) bool {
 	}
 	_ = json.Unmarshal(o.Options, &all)
 	for _, v := range all {
-		if v.Value == value {
-			return true
+		if v.Value != "" {
+			found = append(found, v.Value)
 		}
 		for _, in := range v.Options {
-			if in.Value == value {
-				return true
-			}
+			found = append(found, in.Value)
 		}
 	}
-	return false
+	return found
 }
+
+func (o acpOption) offers(value string) bool { return slices.Contains(o.values(), value) }
 
 func (s *acpSession) option(category string) *acpOption {
 	i := slices.IndexFunc(s.Options, func(o acpOption) bool { return o.Category == category })
@@ -294,6 +294,9 @@ func (c *acpTalk) set(session string, s *acpSession, category, value, lacks stri
 			}
 			c.s.why = c.s.said
 			break
+		}
+		if len(o.values()) > 0 && !o.offers(value) {
+			break // Kiro says yes to every name, and only the prompt fails
 		}
 		if after.Options == nil {
 			return true
@@ -351,7 +354,8 @@ func (c *acpTalk) call(method string, params, result any) (ok bool) {
 			switch {
 			case m.Error != nil:
 				c.fail("%s", m.Error.Error())
-				c.s.signedOut = m.Error.Code == acpSignIn
+				// Kiro uses the same code for other errors, such as a model it does not have.
+				c.s.signedOut = m.Error.Code == acpSignIn && !aboutModel.MatchString(c.s.said) && !limit.MatchString(c.s.said)
 			case result != nil && json.Unmarshal(m.Result, result) != nil:
 				c.fail("%s answered %s in an unknown way.", c.t.Agent.Name, method)
 			default:
