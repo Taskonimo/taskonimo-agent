@@ -74,13 +74,23 @@ func (c Copy) snapshot(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer func() { _ = os.Remove(own.Name()) }()
-	// With the index of the copy only what changed is read again.
+	// With the index of the copy only what changed is read again. Its time goes along: Git looks twice at a file
+	// that is not older than the index, for it may have changed in the same second and kept its size.
+	var written time.Time
 	if from, openErr := os.Open(index); openErr == nil {
+		if info, statErr := from.Stat(); statErr == nil {
+			written = info.ModTime()
+		}
 		_, err = io.Copy(own, from)
 		_ = from.Close()
 	}
 	if err = errors.Join(err, own.Close()); err != nil {
 		return "", err
+	}
+	if !written.IsZero() {
+		if err := os.Chtimes(own.Name(), written, written); err != nil {
+			return "", err
+		}
 	}
 	if info, statErr := os.Stat(own.Name()); statErr == nil && info.Size() == 0 {
 		_ = os.Remove(own.Name()) // an empty file is no index
@@ -97,7 +107,60 @@ func (c Copy) snapshot(ctx context.Context) (string, error) {
 	return gitWith(ctx, c.Root, env, nil, "commit-tree", tree, "-p", "HEAD", "-m", "The files of a Taskonimo task between two stages of its chain")
 }
 
-// HandOver pushes the code of a copy for the next stage and answers its commit.
+// inner are the repositories inside a copy that hold files of their own: submodules somebody filled, and others an
+// agent made or cloned. A commit of the copy has nothing of them but the id of a commit.
+func (c Copy) inner(ctx context.Context, snapshot string) (paths []string, err error) {
+	list, err := git(ctx, c.Root, "ls-tree", "-r", "-z", snapshot)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range strings.Split(list, "\x00") {
+		about, path, _ := strings.Cut(entry, "\t")
+		if !strings.HasPrefix(about, "160000 ") {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(c.Root, path, ".git")); err == nil {
+			paths = append(paths, path)
+		}
+	}
+	return paths, nil
+}
+
+// arrives checks that the next computer can get what the copy holds: the commits of its branch, and the
+// repositories inside it, which come from remotes of their own.
+func (c Copy) arrives(ctx context.Context, remote, snapshot string) error {
+	if _, err := git(ctx, c.Root, "symbolic-ref", "--quiet", "HEAD"); err != nil {
+		return errors.New("the copy of the project is on no branch, so commits of the task could be missing; let the agent finish what it began in Git and go back to its branch")
+	}
+	paths, err := c.inner(ctx, snapshot)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if _, err := git(ctx, c.Root, "config", "--blob", snapshot+":.gitmodules", "--fixed-value", "--get-regexp", `^submodule\..*\.path$`, path); err != nil {
+			return errors.New(path + " is a Git repository of its own, which the next computer would not get; make it a submodule, remove it or let Git ignore it")
+		}
+		at := filepath.Join(c.Root, path)
+		if dirty, err := git(ctx, at, "status", "--porcelain"); err != nil || dirty != "" {
+			return errors.New("the submodule " + path + " has changes that are not committed")
+		}
+		commit, err := git(ctx, at, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+		if on, err := git(ctx, at, "for-each-ref", "--contains", commit, "refs/remotes", "refs/tags"); err == nil && on != "" {
+			continue
+		}
+		// A shallow submodule may know no branch that has it; then the published project names it.
+		if in, err := git(ctx, c.Root, "log", "-1", "--format=%H", "--find-object="+commit, "--remotes="+remote); err != nil || in == "" {
+			return errors.New("the submodule " + path + " has commits that are not pushed")
+		}
+	}
+	return nil
+}
+
+// HandOver pushes the code of a copy for the next stage and answers its commit. Only what arrived in the remote
+// counts as handed over here.
 func (c Copy) HandOver(ctx context.Context, chain string) (string, error) {
 	remote := remoteOf(ctx, c.Folder)
 	if remote == "" {
@@ -107,17 +170,55 @@ func (c Copy) HandOver(ctx context.Context, chain string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := git(ctx, c.Root, "update-ref", handedRef(chain), commit); err != nil {
+	if err := c.arrives(ctx, remote, commit); err != nil {
 		return "", err
 	}
-	return commit, repeat(ctx, func(ctx context.Context) error {
+	if err := repeat(ctx, func(ctx context.Context) error {
 		if err := c.pushLarge(ctx, remote, chain, commit); err != nil {
 			return err
 		}
 		// Without the hooks of the project: nothing is published, and what is half done would not pass them.
 		_, err := git(ctx, c.Root, "push", "--quiet", "--force", "--no-verify", "--recurse-submodules=no", remote, commit+":"+handedRef(chain))
 		return err
-	})
+	}); err != nil {
+		return "", errors.New(withoutAddress(ctx, c.Folder, err.Error()))
+	}
+	_, err = git(ctx, c.Root, "update-ref", handedRef(chain), commit)
+	return commit, err
+}
+
+var address = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"]+|[^\s'"@/]+@[^\s'":]+(:[^\s'"]+)?`)
+
+// withoutAddress leaves the addresses of the project's remotes and the home folder out of what Git said: it goes to
+// Taskonimo, which has no need of them.
+func withoutAddress(ctx context.Context, folder, said string) string {
+	names, _ := git(ctx, folder, "remote")
+	for _, name := range strings.Fields(names) {
+		for _, which := range [][]string{{"remote", "get-url", name}, {"remote", "get-url", "--push", name}} {
+			url, err := git(ctx, folder, which...)
+			if err != nil || url == "" {
+				continue
+			}
+			said = strings.ReplaceAll(said, url, "<remote>")
+			host := url
+			if _, rest, ok := strings.Cut(host, "://"); ok {
+				host = rest
+			} else if !strings.Contains(host, ":") {
+				continue // a folder
+			}
+			host, _, _ = strings.Cut(host, "/")
+			host = host[strings.LastIndex(host, "@")+1:]
+			host, _, _ = strings.Cut(host, ":")
+			if len(host) > 2 {
+				said = strings.ReplaceAll(said, host, "<remote>")
+			}
+		}
+	}
+	said = address.ReplaceAllString(said, "<remote>")
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
+		said = strings.ReplaceAll(said, home, "~")
+	}
+	return said
 }
 
 // pushLarge sends the files of Git LFS, which is otherwise done by a hook.
@@ -147,11 +248,7 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 	if err != nil {
 		return old, "", &failure{"not_a_repository", err.Error()}
 	}
-	leave, err := enter(ctx, folder)
-	if err != nil {
-		return old, "", &failure{"copy_failed", err.Error()}
-	}
-	defer leave()
+	// Before its turn: other tasks of this repository need not wait for the network.
 	remote := h.fetch(ctx, folder)
 	if remote == "" {
 		return old, "", &failure{"code_not_received", "The project has no Git remote on this computer."}
@@ -165,8 +262,13 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 		}
 		return nil
 	}); err != nil {
-		return old, "", &failure{"code_not_received", err.Error()}
+		return old, "", &failure{"code_not_received", withoutAddress(ctx, folder, err.Error())}
 	}
+	leave, err := enter(ctx, folder)
+	if err != nil {
+		return old, "", &failure{"copy_failed", err.Error()}
+	}
+	defer leave()
 	failed := func(err error) (Copy, string, error) { return old, kept, &failure{"copy_failed", err.Error()} }
 
 	there := old.Root != "" && old.exists(ctx)
@@ -181,7 +283,7 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 		c.Folder, c.Root = folder, h.path("worktrees", safeName(projectKey+"-"+taskKey)+"-"+run[:8])
 		c.Work = filepath.Join(c.Root, prefix)
 	}
-	if err := c.mayHoldBranch(ctx, there, from.Commit); err != nil {
+	if err := c.mayHoldBranch(ctx, there, old.Branch, from.Commit); err != nil {
 		return old, "", err
 	}
 	if there {
@@ -198,6 +300,16 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 		}
 		if _, err := git(ctx, c.Root, "read-tree", "--reset", "-u", from.Commit); err != nil {
 			return failed(err)
+		}
+		// Left at its old commit, a submodule would go back with the next hand-over.
+		inner, err := c.inner(ctx, from.Commit)
+		if err != nil {
+			return failed(err)
+		}
+		if len(inner) > 0 {
+			if _, err := git(ctx, c.Root, append([]string{"submodule", "--quiet", "update", "--"}, inner...)...); err != nil {
+				return old, kept, &failure{"code_not_received", withoutAddress(ctx, folder, err.Error())}
+			}
 		}
 	} else {
 		_, _ = git(ctx, folder, "worktree", "prune")
@@ -229,8 +341,8 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 }
 
 // mayHoldBranch tells whether the branch of the code can be the one of the copy: another of the same name may
-// hold work of the person that is nowhere else.
-func (c Copy) mayHoldBranch(ctx context.Context, there bool, commit string) error {
+// hold work of the person that is nowhere else. known is the branch this copy had last.
+func (c Copy) mayHoldBranch(ctx context.Context, there bool, known, commit string) error {
 	taken := func(why string) error { return &failure{"branch_taken", why} }
 	ref := "refs/heads/" + c.Branch
 	if _, err := git(ctx, c.Folder, "check-ref-format", ref); err != nil || strings.HasPrefix(c.Branch, "-") {
@@ -259,6 +371,9 @@ func (c Copy) mayHoldBranch(ctx context.Context, there bool, commit string) erro
 	if err != nil || own {
 		return nil // there is no such branch, or it is the one of this copy, whose commits keep holds
 	}
+	if c.Branch != known && !strings.HasPrefix(c.Branch, "taskonimo/") {
+		return taken("The branch " + c.Branch + " is on this computer already, and this task did not make it.")
+	}
 	if _, err := git(ctx, c.Folder, "merge-base", "--is-ancestor", at, commit+"^1"); err != nil {
 		return taken("The branch " + c.Branch + " on this computer has commits that the branch of this task does not have.")
 	}
@@ -274,7 +389,7 @@ func (c Copy) keep(ctx context.Context, chain string) (string, error) {
 	if c.isHanded(ctx, chain, now) {
 		return "", nil
 	}
-	ref := "refs/taskonimo/kept/" + chain[:8] + "-" + time.Now().Format("20060102-150405")
+	ref := "refs/taskonimo/kept/" + chain[:8] + "-" + time.Now().Format("20060102-150405") + "-" + newID()[:4]
 	_, err = git(ctx, c.Root, "update-ref", ref, now)
 	return ref, err
 }
@@ -299,9 +414,16 @@ func (c Copy) isHanded(ctx context.Context, chain, snapshot string) bool {
 // tries it: the one that worked last may not reach the remote.
 func forgetCode(ctx context.Context, folder, chain string) {
 	if remote := remoteOf(ctx, folder); remote != "" {
-		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		_, _ = git(ctx, folder, "push", "--quiet", "--no-verify", remote, ":"+handedRef(chain))
+		_ = repeat(ctx, func(ctx context.Context) error {
+			left, err := git(ctx, folder, "ls-remote", remote, handedRef(chain))
+			if err != nil || left == "" {
+				return err
+			}
+			_, err = git(ctx, folder, "push", "--quiet", "--no-verify", remote, ":"+handedRef(chain))
+			return err
+		})
 	}
 }
 

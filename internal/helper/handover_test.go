@@ -230,9 +230,9 @@ func TestNothingIsLost(t *testing.T) {
 	sh(t, weak.folder, `git branch theirs; git worktree add -q ../theirs theirs; cd ../theirs; echo x > x; git add x; git commit -qm x`)
 	sh(t, a.Root, `git branch -m theirs`)
 	last := handOver(t, a)
-	for what, prepare := range map[string]string{"checked out": "true", "with other commits": `git worktree remove --force ../theirs`} {
+	for _, what := range []string{"checked out", "with other commits"} {
 		if what == "with other commits" {
-			sh(t, weak.folder, prepare)
+			sh(t, weak.folder, `git worktree remove --force ../theirs`)
 		}
 		if _, _, err := weak.take(b, runB, last, "theirs"); code(err) != "branch_taken" {
 			t.Errorf("%s: %v", what, err)
@@ -243,6 +243,13 @@ func TestNothingIsLost(t *testing.T) {
 	}
 	if got := sh(t, b.Root, `git symbolic-ref --short HEAD; cat a.txt`); got != a.Branch+"\ntwo" {
 		t.Errorf("the copy after a refusal:\n%s", got)
+	}
+	// A branch the person has, even one that could go forward without a loss, is theirs.
+	sh(t, weak.folder, `git branch develop HEAD`)
+	sh(t, a.Root, `git branch -m develop`)
+	was := sh(t, weak.folder, `git rev-parse develop`)
+	if _, _, err := weak.take(b, runB, last, "develop"); code(err) != "branch_taken" || sh(t, weak.folder, `git rev-parse develop`) != was {
+		t.Errorf("a branch of the person: %v", err)
 	}
 	for _, bad := range []string{"-f", "a..b", "a b", "../x"} {
 		if _, _, err := weak.take(b, runB, last, bad); code(err) != "branch_taken" {
@@ -280,6 +287,120 @@ func TestCopyOfAChainGoes(t *testing.T) {
 	}
 	if got := sh(t, s.folder, `git show `+commit+`:new.txt; git rev-parse `+handedRef(chainA)); got != "new\n"+commit {
 		t.Errorf("kept: %s", got)
+	}
+}
+
+// TestInnerRepositories: a commit has nothing of a repository inside the copy, so it is neither handed over
+// nor removed as if it had; a submodule goes when its own remote has it.
+func TestInnerRepositories(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1") // the submodule of this test is a folder
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+	remote, sites := newSites(t, "strong", "weak")
+	strong, weak, ctx := sites[0], sites[1], context.Background()
+	a := strong.prepare(t, "WEB-1", runA)
+	refused := func(c Copy, want string) {
+		t.Helper()
+		if commit, err := c.HandOver(ctx, chainA); err == nil || commit != "" || !strings.Contains(err.Error(), want) {
+			t.Errorf("handed over %q, %v; want %q", commit, err, want)
+		}
+	}
+	sh(t, a.Root, `git init -q lib; cd lib; echo x > x; git add x; git commit -qm x; echo y > y`)
+	refused(a, "lib is a Git repository of its own")
+	if gone, _ := RemoveCopy(ctx, a, chainA); gone || sh(t, a.Root, `cat lib/y`) != "y" {
+		t.Error("the copy with a repository inside was removed")
+	}
+	sh(t, a.Root, `rm -rf lib`)
+
+	dep := filepath.Join(filepath.Dir(remote), "dep")
+	sh(t, filepath.Dir(remote), `git init -q dep; cd dep; echo 1 > d; git add d; git commit -qm 1`)
+	sh(t, a.Root, `git submodule --quiet add "`+dep+`" dep; git commit -qm dep`)
+	b, _, err := weak.take(Copy{}, runB, handOver(t, a), a.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh(t, b.Root, `git submodule --quiet update --init`)
+	sh(t, a.Root, `echo 2 > dep/d`)
+	refused(a, "dep has changes that are not committed")
+	sh(t, a.Root, `cd dep; git commit -qam 2`)
+	refused(a, "dep has commits that are not pushed")
+	sh(t, a.Root, `cd dep; git push -q origin HEAD:refs/heads/two; git fetch -q`)
+	last := handOver(t, a)
+	if b, _, err = weak.take(b, runB, last, a.Branch); err != nil {
+		t.Fatal(err)
+	}
+	if got := sh(t, b.Root, `cat dep/d; git status --porcelain`); got != "2\n M dep" {
+		t.Errorf("the submodule arrived as %q", got)
+	}
+	if gone, _ := RemoveCopy(ctx, a, chainA); gone {
+		t.Error("the copy with a submodule was removed")
+	}
+}
+
+// TestOffItsBranch: on no branch the commits of the task would be missing on the other computer.
+func TestOffItsBranch(t *testing.T) {
+	remote, sites := newSites(t, "strong")
+	a := sites[0].prepare(t, "WEB-1", runA)
+	sh(t, a.Root, `git branch side; echo two > a.txt; git commit -qam two`)
+	for _, left := range []string{
+		`git checkout -q --detach HEAD~1`,
+		`git checkout -q side; echo three > a.txt; git commit -qam three; git checkout -q ` + a.Branch + `; git rebase side >/dev/null 2>&1 || true`,
+	} {
+		sh(t, a.Root, left)
+		if commit, err := a.HandOver(context.Background(), chainA); err == nil || commit != "" || !strings.Contains(err.Error(), "on no branch") {
+			t.Errorf("%s: %q, %v", left, commit, err)
+		}
+		sh(t, a.Root, `git rebase --abort 2>/dev/null || true; git checkout -q -f `+a.Branch)
+	}
+	if got := sh(t, remote, `git for-each-ref refs/taskonimo`); got != "" {
+		t.Errorf("in the remote: %s", got)
+	}
+}
+
+// TestRefusedPush: what the remote refused is not handed over, and the address stays here.
+func TestRefusedPush(t *testing.T) {
+	remote, sites := newSites(t, "strong")
+	s, ctx := sites[0], context.Background()
+	c := s.prepare(t, "WEB-1", runA)
+	sh(t, c.Root, `echo two > a.txt`)
+	sh(t, remote, `printf '#!/bin/sh\necho too large >&2\nexit 1\n' > hooks/pre-receive; chmod +x hooks/pre-receive`)
+	commit, err := c.HandOver(ctx, chainA)
+	if commit != "" || err == nil || !strings.Contains(err.Error(), "too large") || strings.Contains(err.Error(), remote) {
+		t.Fatalf("%q, %v", commit, err)
+	}
+	if gone, err := RemoveCopy(ctx, c, chainA); gone || err != nil || wasHanded(ctx, s.folder, chainA) {
+		t.Errorf("work that is only here was removed: %v, %v", gone, err)
+	}
+}
+
+func TestWithoutAddress(t *testing.T) {
+	folder := newRepo(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for url, said := range map[string]string{
+		"https://me:key@git.acme.test/acme/secret.git": "fatal: unable to access 'https://git.acme.test/acme/secret.git/': Could not resolve host: git.acme.test",
+		"git@git.acme.test:acme/secret.git":            "ssh: Could not resolve hostname git.acme.test: no\ngit@git.acme.test: Permission denied",
+		home + "/acme/secret.git":                      "fatal: '" + home + "/acme/secret.git' does not appear to be a git repository in " + home + "/x",
+	} {
+		sh(t, folder, `git remote remove origin 2>/dev/null || true; git remote add origin '`+url+`'`)
+		got := withoutAddress(context.Background(), folder, said)
+		if strings.Contains(got, "acme") || strings.Contains(got, home) || !strings.Contains(got, "<remote>") {
+			t.Errorf("%s: %s", url, got)
+		}
+	}
+}
+
+// TestChangeInTheSameSecond: a file that changed right after Git wrote its index, and kept its size, goes along.
+func TestChangeInTheSameSecond(t *testing.T) {
+	_, sites := newSites(t, "strong")
+	c := sites[0].prepare(t, "WEB-1", runA)
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	sh(t, c.Root, `echo old > a.txt; git add a.txt; echo new > a.txt`)
+	time.Sleep(1100 * time.Millisecond)
+	if got := sh(t, c.Root, `git show `+handOver(t, c)+`:a.txt`); got != "new" {
+		t.Errorf("handed over %q", got)
 	}
 }
 
@@ -364,7 +485,7 @@ func TestChainAcrossComputers(t *testing.T) {
 	chain(one, proto.Chain{ID: chainA, Carry: true})
 	one.give(runA, "WEB-1")
 	until(t, "a turn without the remote", func() bool { return len(one.run(runA).ends) == 3 })
-	if e := one.run(runA).ends[2]; e.Status != proto.Ready || e.Code != "" || !strings.Contains(e.CodeFailure, "remote.git") {
+	if e := one.run(runA).ends[2]; e.Status != proto.Ready || e.Code != "" || !strings.Contains(e.CodeFailure, "<remote>") {
 		t.Errorf("the end %+v", e)
 	}
 	chain(two, proto.Chain{ID: chainA, From: &proto.From{Commit: e.Code, Branch: e.Branch}})

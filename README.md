@@ -123,6 +123,10 @@ it, and each computer that hands code over must be allowed to push. Taskonimo ne
 - What stood in the copy and was not handed over is kept in this repository, under `refs/taskonimo/kept/…`.
 - When the chain is done, the copy goes also with uncommitted files that were handed over: they stay in the commit of
   `refs/taskonimo/chains/…` in this repository. A copy you changed by hand after that stays.
+- A Git repository inside the copy, which is no submodule, does not travel, nor does a submodule with commits that are not
+  pushed. The stage then fails and says so. It fails too when the agent left the copy on no branch.
+- A branch of yours with the same name as the one of the task is never changed: the stage fails instead.
+- Taskonimo gets the words of Git when something fails, without the address of the remote and your home folder.
 - Files that Git ignores do not travel. Each computer uses its own, such as `.env`.
 - When the code cannot be pushed or fetched, the stage fails and says what Git said. "Try again" repeats it.
 

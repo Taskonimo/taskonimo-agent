@@ -260,7 +260,11 @@ func removeCopy(ctx context.Context, c Copy, handed string) bool {
 		return true
 	}
 	if handed != "" {
-		if now, err := c.snapshot(ctx); err == nil && c.isHanded(ctx, handed, now) {
+		now, err := c.snapshot(ctx)
+		if err == nil && c.isHanded(ctx, handed, now) {
+			if inner, err := c.inner(ctx, now); err != nil || len(inner) > 0 {
+				return false // a commit does not hold them
+			}
 			_, err = git(ctx, c.Folder, "worktree", "remove", "--force", c.Root)
 			return err == nil
 		}
