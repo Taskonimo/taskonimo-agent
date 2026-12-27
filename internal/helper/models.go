@@ -52,29 +52,30 @@ func claudeModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 			rows = said.Response.Response.Models
 		}
 	}
-	var models, fixed []proto.Model
+	var moving, now, others []proto.Model // in this order: the newest versions before the older ones
 	for _, r := range rows {
 		if r.Disabled || r.Value == "" {
 			continue
 		}
 		m := proto.Model{ID: r.Value, Name: r.Name, Efforts: append([]string{}, r.Levels...)}
-		now := m
-		now.ID = r.Resolved
+		is := m
+		is.ID = r.Resolved
 		switch {
 		case r.Value == "default": // what a role without a model gets; its name is not one of a model
-			now.Name = ""
+			is.Name = ""
 		case r.Resolved == "" || strings.HasPrefix(r.Resolved, r.Value): // the same, perhaps with a date
-			models = append(models, m)
+			others = append(others, m)
 			continue
 		default: // "opus": today this one, some day another
 			m.Newest = true
-			models = append(models, m)
+			moving = append(moving, m)
 		}
-		if now.ID != "" {
-			fixed = append(fixed, now)
+		if is.ID != "" {
+			now = append(now, is)
 		}
 	}
-	for _, m := range fixed {
+	models := []proto.Model{}
+	for _, m := range slices.Concat(moving, now, others) {
 		if i := slices.IndexFunc(models, func(x proto.Model) bool { return x.ID == m.ID }); i < 0 {
 			models = append(models, m)
 		} else if models[i].Name == "" {

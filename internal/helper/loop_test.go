@@ -34,7 +34,7 @@ type fakeServer struct {
 	places       int      // how many may work at once; 0 is 1
 	old          bool     // a server that knows only one run
 	asked        []proto.SyncRequest
-	askModels    bool     // the person wants the lists again
+	askModels    string   // the person wants the lists again
 	askedAtClaim int      // how many of them came before the first claim
 	claims       []string // the runs a claim said it has, joined
 	reports      int
@@ -192,7 +192,9 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &in)
 		s.agents = in.Agents
 		s.asked = append(s.asked, in)
-		s.askModels = s.askModels && !in.ModelsAsked
+		if in.ModelsAsked == s.askModels {
+			s.askModels = ""
+		}
 		out := proto.SyncAnswer{Links: s.links, Claimable: (s.old || len(s.working) < max(s.places, 1)) && len(s.queue) > 0, Ended: []string{}, LookIn: s.lookIn, AskModels: s.askModels}
 		if len(s.working) > 0 {
 			out.Working = &s.working[0]

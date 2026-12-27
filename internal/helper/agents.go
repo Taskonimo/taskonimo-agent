@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Taskonimo/taskonimo-agent/internal/proto"
@@ -44,21 +45,43 @@ type asker func(ctx context.Context, input string, args ...string) (string, erro
 const checkTime = 30 * time.Second
 
 func runnerOf(program, path string) runner {
-	ask := askerOf(program, path)
-	return func(ctx context.Context, args ...string) (string, error) { return ask(ctx, "", args...) }
+	return func(ctx context.Context, args ...string) (string, error) {
+		return ask(ctx, program, path, "", "", args)
+	}
 }
 
+// askerOf asks in an empty folder. In the one the helper was started from there may be settings of a
+// project, and an agent runs commands they name. It is not in the common temporary folder, where others
+// could put such settings above it.
 func askerOf(program, path string) asker {
 	return func(ctx context.Context, input string, args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, program, args...)
-		if input != "" {
-			cmd.Stdin = strings.NewReader(input)
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
 		}
-		cmd.Env = agentEnv(path)
-		cmd.WaitDelay = time.Second
-		out, err := cmd.Output()
-		return string(out), err
+		if err := os.MkdirAll(cache, 0o700); err != nil {
+			return "", err
+		}
+		dir, err := os.MkdirTemp(cache, "taskonimo-agent-")
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		return ask(ctx, program, path, dir, input, args)
 	}
+}
+
+func ask(ctx context.Context, program, path, dir, input string, args []string) (string, error) {
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.Dir, cmd.Env = dir, agentEnv(path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // it ends with all it started
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
+	out, err := cmd.Output()
+	return string(out), err
 }
 
 // Agents in the order they are offered.

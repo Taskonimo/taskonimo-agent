@@ -54,9 +54,10 @@ type SyncRequest struct {
 	LinkAgents map[string][]string `json:"linkAgents,omitzero"`
 	// Models is what an agent offers, by its code, when it changed.
 	Models map[string][]Model `json:"models,omitempty"`
-	// AsksModels: this helper asks the agents again when the server says AskModels. ModelsAsked: it did.
-	AsksModels  bool `json:"asksModels,omitempty"`
-	ModelsAsked bool `json:"modelsAsked,omitempty"`
+	// AsksModels: this helper asks the agents again when the server says AskModels. ModelsAsked: it did, for
+	// this wish.
+	AsksModels  bool   `json:"asksModels,omitempty"`
+	ModelsAsked string `json:"modelsAsked,omitempty"`
 }
 
 type Model struct {
@@ -79,7 +80,7 @@ type SyncAnswer struct {
 	Ended     []string `json:"ended"`
 	Claimable bool     `json:"claimable"`
 	LookIn    int      `json:"lookIn,omitempty"`    // seconds until a run that waits for its time can be taken
-	AskModels bool     `json:"askModels,omitempty"` // the person wants the lists of models read again
+	AskModels string   `json:"askModels,omitempty"` // the wish of the person to have the lists of models read again
 }
 
 // AtWork are the runs this computer should be working on.

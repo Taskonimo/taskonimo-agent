@@ -38,8 +38,8 @@ type Helper struct {
 
 	agents   []Found
 	offers   map[string]offer // by agent
-	wanted   bool             // the server wants all agents asked for their models again
-	did      bool             // they were, and the server does not know yet
+	wanted   string           // the wish to have all agents asked for their models again
+	did      string           // the wish that is done, and the server does not know yet
 	links    []proto.Link     // as the server said last
 	scanned  time.Time
 	looks    chan struct{}
@@ -114,17 +114,17 @@ func (h *Helper) Run(ctx context.Context) error {
 	h.scanned = time.Now()
 	var scan chan []Found
 	var asked chan map[string]offer
-	all := false // that is what is being asked now
+	wish := "" // what is being asked now is for this one
 	askModels := func() {
 		if asked != nil {
 			return
 		}
-		f := askAll(ctx, h.Config.Path, h.agents, h.offers, h.wanted)
-		if f == nil && h.wanted { // no agent here has a list
+		f := askAll(ctx, h.Config.Path, h.agents, h.offers, h.wanted != "")
+		if f == nil && h.wanted != "" { // no agent here has a list
 			f = func() map[string]offer { return nil }
 		}
 		if f != nil {
-			all, asked = h.wanted, make(chan map[string]offer, 1)
+			wish, asked = h.wanted, make(chan map[string]offer, 1)
 			go func(said chan<- map[string]offer) { said <- f() }(asked)
 		}
 	}
@@ -160,10 +160,12 @@ func (h *Helper) Run(ctx context.Context) error {
 		case said := <-asked:
 			asked = nil
 			news := heard(h.offers, said)
-			if all { // a wish that came meanwhile is done with it
-				h.wanted, h.did = false, true
+			if wish != "" {
+				if h.did = wish; h.wanted == wish { // else the person wished again meanwhile
+					h.wanted = ""
+				}
 			}
-			if news || all {
+			if news || wish != "" {
 				h.look()
 			}
 			askModels()
@@ -173,7 +175,7 @@ func (h *Helper) Run(ctx context.Context) error {
 				return err
 			}
 			h.next(err)
-			if h.wanted {
+			if h.wanted != "" {
 				askModels()
 			}
 		case <-h.ends:
@@ -329,7 +331,7 @@ func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
 			o.told = true
 			h.offers[code] = o
 		}
-		h.did, h.wanted = false, s.AskModels
+		h.did, h.wanted = "", s.AskModels
 		h.links = append([]proto.Link{}, s.Links...)
 		now, can := settings.linkAgents(h.links, h.agents), carries(ctx, h.links)
 		if s.Runs == nil || (told != nil && reflect.DeepEqual(told, now) && slices.Equal(carry, can)) {

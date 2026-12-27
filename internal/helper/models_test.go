@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,7 +20,7 @@ var modelAnswers = map[string]struct{ args, out, want string }{
 {"type":"control_response","response":{"subtype":"success","request_id":"other","response":{"models":[{"value":"no"}]}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"taskonimo-models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","supportedEffortLevels":["low","max"]},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","max"]},{"value":"sonnet[1m]","resolvedModel":"claude-sonnet-5-6[1m]","displayName":"Sonnet (1M context)","supportedEffortLevels":["low"]},{"value":"claude-haiku-4-5","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku 4.5"},{"value":"fable","resolvedModel":"claude-fable-5-1","displayName":"Fable 5.1"},{"value":"claude-fable-5-1","resolvedModel":"claude-fable-5-1","displayName":"Fable 5.1"},{"value":"next","resolvedModel":"claude-next","displayName":"Next","disabled":true}]}}}
 `,
-		"opus=Opus 5.6*[low max] sonnet[1m]=Sonnet (1M context)*[low] claude-haiku-4-5=Haiku 4.5[] fable=Fable 5.1*[] claude-fable-5-1=Fable 5.1[] claude-opus-5-6=Opus 5.6[low max] claude-sonnet-5-6[1m]=Sonnet (1M context)[low]"},
+		"opus=Opus 5.6*[low max] sonnet[1m]=Sonnet (1M context)*[low] fable=Fable 5.1*[] claude-opus-5-6=Opus 5.6[low max] claude-sonnet-5-6[1m]=Sonnet (1M context)[low] claude-fable-5-1=Fable 5.1[] claude-haiku-4-5=Haiku 4.5[]"},
 	"muse": {"serve --no-session-log", `{"jsonrpc":"2.0","id":"1","result":{"serverInfo":{"name":"muse"}}}
 {"jsonrpc":"2.0","method":"news","params":{}}
 {"jsonrpc":"2.0","id":"2","result":{"models":[{"modelId":"muse-ember-1.1","displayLabel":"Muse Ember 1.1","variants":["low"]}]}}
@@ -141,7 +143,7 @@ func TestModelsAskedAgain(t *testing.T) {
 			for _, m := range in.Models["codex"] {
 				models = append(models, m.ID)
 			}
-			if in.ModelsAsked {
+			if in.ModelsAsked != "" {
 				done++
 			}
 			if !in.AsksModels {
@@ -152,16 +154,65 @@ func TestModelsAskedAgain(t *testing.T) {
 	}
 	until(t, "the first list", func() bool { m, _ := told(); return len(m) == 1 })
 	list("gpt-2")
-	s.set(func() { s.askModels = true })
+	s.set(func() { s.askModels = "first" })
 	until(t, "the new list", func() bool { m, n := told(); return fmt.Sprint(m) == "[gpt-1 gpt-2]" && n == 1 })
-	s.set(func() { s.askModels = true })
+	s.set(func() { s.askModels = "second" })
 	until(t, "the end without news", func() bool { _, n := told(); return n == 2 })
 	time.Sleep(700 * time.Millisecond) // two more looks
 	if m, n := told(); fmt.Sprint(m) != "[gpt-1 gpt-2]" || n != 2 || strings.Count(text(h, "asked"), "x") != 3 {
 		t.Errorf("told %v, done %d times, asked %q", m, n, text(h, "asked"))
 	}
-	s.set(func() { s.find, s.askModels = func(string) []Found { return nil }, true })
+	s.set(func() { s.find, s.askModels = func(string) []Found { return nil }, "third" })
 	until(t, "the end without agents", func() bool { _, n := told(); return n == 3 })
+}
+
+// TestModelsWishedMeanwhile: a wish that comes while the agents are asked for an earlier one is not done with it.
+func TestModelsWishedMeanwhile(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	codex, _ := agentOf("codex")
+	fake := fakeProgram(t, "codex", `echo x >> '`+h.path("asked")+`'; sleep 1; echo '{"models":[{"slug":"gpt-1"}]}'`)
+	s.find = func(string) []Found { return []Found{{Agent: codex, Program: fake}} }
+	asked := func() int { return strings.Count(text(h, "asked"), "x") }
+	startHelper(t, h, s)
+	s.set(func() { s.askModels = "first" })
+	until(t, "asked for the first wish", func() bool { return asked() == 2 })
+	s.set(func() { s.askModels = "second" })
+	until(t, "the second is done", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.asked[len(s.asked)-1].ModelsAsked == "second"
+	})
+	if asked() != 3 {
+		t.Errorf("asked %d times, want 3", asked())
+	}
+}
+
+// TestAskedInAnEmptyFolder: an agent does not see the project the helper was started from, and what it
+// started ends with it.
+func TestAskedInAnEmptyFolder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+	out, err := askerOf(fakeProgram(t, "codex", `pwd; ls -A`), os.Getenv("PATH"))(context.Background(), "")
+	dir, more, _ := strings.Cut(out, "\n")
+	if err != nil || !strings.Contains(dir, "taskonimo-agent-") || more != "" {
+		t.Errorf("asked in %q with %q: %v", dir, more, err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the folder is still there: %v", err)
+	}
+	child := t.TempDir() + "/child"
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := askerOf(fakeProgram(t, "codex", `sleep 60 & echo $! > '`+child+`'; wait`), os.Getenv("PATH"))(ctx, ""); err == nil {
+		t.Error("it was not ended")
+	}
+	raw, _ := os.ReadFile(child)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if pid == 0 {
+		t.Fatal("it did not start")
+	}
+	until(t, "the end of its child", func() bool { return syscall.Kill(pid, 0) != nil })
 }
 
 func TestStaleModels(t *testing.T) {
