@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,23 +25,31 @@ type fakeServer struct {
 	*httptest.Server
 	t      *testing.T
 	folder string
+	links  []proto.Link
 
-	mu       sync.Mutex
-	queue    []*fakeRun
-	runs     map[string]*fakeRun
-	working  string
-	streams  map[chan struct{}]bool
-	syncs    int
-	revoked  bool
-	loseOne  map[string]bool // the next answer of this kind gets lost after it was done
-	refuse   string          // a message the server does not take
-	offline  bool
-	proxy    int // the status a proxy answers with in place of the server
-	proxied  map[string]int
-	gotProto map[string]bool
-	agents   []string                     // what the helper said last
-	agent    string                       // the one a claim names
-	find     func(program string) []Found // what is installed; Claude Code alone without it
+	mu           sync.Mutex
+	queue        []*fakeRun
+	runs         map[string]*fakeRun
+	working      []string // the runs at work
+	places       int      // how many may work at once; 0 is 1
+	old          bool     // a server that knows only one run
+	asked        []proto.SyncRequest
+	askedAtClaim int      // how many of them came before the first claim
+	claims       []string // the runs a claim said it has, joined
+	reports      int
+	role         map[string][2]string // model and level a claim names, by run
+	streams      map[chan struct{}]bool
+	syncs        int
+	revoked      bool
+	loseOne      map[string]bool // the next answer of this kind gets lost after it was done
+	refuse       string          // a message the server does not take
+	offline      bool
+	proxy        int // the status a proxy answers with in place of the server
+	proxied      map[string]int
+	gotProto     map[string]bool
+	agents       []string                     // what the helper said last
+	agent        string                       // the one a claim names
+	find         func(program string) []Found // what is installed; Claude Code alone without it
 }
 
 func (s *fakeServer) found(program string) []Found {
@@ -83,6 +92,11 @@ func (s *fakeServer) give(id, key string, messages ...string) {
 	s.queue = append(s.queue, r)
 	s.mu.Unlock()
 	s.signal()
+}
+
+// leave needs s.mu.
+func (s *fakeServer) leave(id string) {
+	s.working = slices.DeleteFunc(s.working, func(x string) bool { return x == id })
 }
 
 func (s *fakeServer) signal() {
@@ -174,9 +188,13 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		var in proto.SyncRequest
 		_ = json.Unmarshal(body, &in)
 		s.agents = in.Agents
-		out := proto.SyncAnswer{Claimable: s.working == "" && len(s.queue) > 0, Ended: []string{}}
-		if s.working != "" {
-			out.Working = &s.working
+		s.asked = append(s.asked, in)
+		out := proto.SyncAnswer{Links: s.links, Claimable: (s.old || len(s.working) < max(s.places, 1)) && len(s.queue) > 0, Ended: []string{}}
+		if len(s.working) > 0 {
+			out.Working = &s.working[0]
+		}
+		if !s.old {
+			out.Runs = append([]string{}, s.working...)
 		}
 		for _, k := range in.Known {
 			if run := s.runs[k]; run == nil || run.state == "closed" {
@@ -185,19 +203,32 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		answer("sync", out)
 	case "claim":
-		if s.working == "" {
-			if len(s.queue) == 0 {
+		var in proto.ClaimRequest
+		_ = json.Unmarshal(body, &in)
+		if s.old {
+			in.Have = nil
+		}
+		if len(s.claims) == 0 {
+			s.askedAtClaim = len(s.asked)
+		}
+		s.claims = append(s.claims, strings.Join(in.Have, " "))
+		again := slices.IndexFunc(s.working, func(id string) bool { return !slices.Contains(in.Have, id) })
+		if again < 0 {
+			if len(s.queue) == 0 || len(s.working) >= max(s.places, 1) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 			next := s.queue[0]
 			s.queue = s.queue[1:]
 			next.turn++
-			next.state, s.working = "working", next.id
+			next.state = "working"
+			again = len(s.working)
+			s.working = append(s.working, next.id)
 		}
-		run := s.runs[s.working]
+		run := s.runs[s.working[again]]
 		out := proto.ClaimAnswer{Run: run.id, Turn: run.turn, First: run.turn == 1, Messages: run.messages, Brief: "BRIEF", Instructions: "RULES"}
-		out.Agent = s.agent
+		out.Agent, out.Place = s.agent, again+1
+		out.Model, out.Effort = s.role[run.id][0], s.role[run.id][1]
 		out.Task.Key, out.Link.Folder, out.MCP.URL, out.MCP.Token = run.key, s.folder, s.URL+"/mcp", "run-token"
 		answer("claim", out)
 	case "runs":
@@ -207,9 +238,10 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if part[2] == "progress" {
+			s.reports++
 			var in proto.ProgressRequest
 			_ = json.Unmarshal(body, &in)
-			current := s.working == run.id && in.Turn == run.turn
+			current := slices.Contains(s.working, run.id) && in.Turn == run.turn
 			if current {
 				if in.Workdir != "" {
 					run.workdir, run.branch, run.talk = in.Workdir, in.Branch, in.Conversation
@@ -236,11 +268,12 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if s.working != run.id || in.Turn != run.turn {
+		if !slices.Contains(s.working, run.id) || in.Turn != run.turn {
 			deny(w, http.StatusConflict, "stale")
 			return
 		}
-		run.ends, run.state, s.working = append(run.ends, in), in.Status, ""
+		run.ends, run.state = append(run.ends, in), in.Status
+		s.leave(run.id)
 		answer("finish", proto.FinishAnswer{State: run.state})
 	}
 }
@@ -380,7 +413,7 @@ func TestStop(t *testing.T) {
 	pid := strings.TrimSpace(text(h, "pid"))
 	next(t, h, result(answerDone))
 	s.give(runB, "WEB-2")
-	s.set(func() { s.working = ""; s.runs[runA].state = "stopped" })
+	s.set(func() { s.leave(runA); s.runs[runA].state = "stopped" })
 	until(t, "the next one is done", func() bool { return s.run(runB).state == "ready" })
 	if alive(pid) {
 		t.Error("the stopped agent is still there")
@@ -588,7 +621,7 @@ func TestManySteps(t *testing.T) {
 	s := newFakeServer(t, "")
 	s.give(runA, "WEB-1")
 	s.mu.Lock()
-	s.working, s.runs[runA].turn = runA, 1
+	s.working, s.runs[runA].turn = []string{runA}, 1
 	s.mu.Unlock()
 	b := h.newOutbox(runA, 1)
 	want := []string{}
@@ -629,7 +662,7 @@ func TestAnotherAgent(t *testing.T) {
 	s := newFakeServer(t, repo)
 	codex, _ := agentOf("codex")
 	missing := "is not signed in"
-	fake := fakeClaude(t, `[ "$1" = mcp ] && echo "[]" && exit; echo "$@" | tail -c 20 >> '`+h.path("calls")+`'; `+codexTurn)
+	fake := fakeClaude(t, `[ "$1" = debug ] && exit 1; [ "$1" = mcp ] && echo "[]" && exit; echo "$@" | tail -c 20 >> '`+h.path("calls")+`'; `+codexTurn)
 	s.agent = "codex"
 	s.find = func(claude string) []Found {
 		return []Found{{Agent: Agents[0], Program: claude}, {Agent: codex, Program: fake, Missing: missing}, {Agent: Agents[len(Agents)-1], Program: "/x", Off: true}}

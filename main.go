@@ -1,5 +1,5 @@
 // taskonimo-agent takes the tasks a person gives to their agent in Taskonimo and starts their own
-// Claude Code on them, on their own computer.
+// AI agents on them, on their own computer.
 package main
 
 import (
@@ -20,9 +20,10 @@ import (
 const usage = `taskonimo-agent takes the tasks you give to your agent in Taskonimo.
 
   taskonimo-agent connect [--server URL]   connect the project in this folder
-  taskonimo-agent status                   show the connection and the current task
+  taskonimo-agent status                   show the connection and the current tasks
   taskonimo-agent enable AGENT             let an agent do your tasks here
   taskonimo-agent disable AGENT            no longer let it
+                                           with --project: only for the project in this folder
   taskonimo-agent run                      work in the foreground
   taskonimo-agent disconnect               stop and forget the connection
   taskonimo-agent version
@@ -47,8 +48,15 @@ func run(ctx context.Context, args []string) error {
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	server := flags.String("server", "", "the address of Taskonimo")
+	project := flags.Bool("project", false, "only for the project in this folder")
 	if err := flags.Parse(args[1:]); err != nil {
 		return helper.ErrTold
+	}
+	agent := flags.Arg(0)
+	if flags.NArg() > 1 { // what stands after the agent
+		if err := flags.Parse(flags.Args()[1:]); err != nil {
+			return helper.ErrTold
+		}
 	}
 	if args[0] == "version" {
 		fmt.Println(helper.Version)
@@ -76,7 +84,7 @@ func run(ctx context.Context, args []string) error {
 	case "status":
 		return setup.Status(ctx)
 	case "enable", "disable":
-		return setup.Switch(flags.Arg(0), args[0] == "enable")
+		return setup.Switch(ctx, agent, args[0] == "enable", *project)
 	case "disconnect":
 		return setup.Disconnect(ctx, helper.RemoveService)
 	case "run":

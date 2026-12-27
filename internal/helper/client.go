@@ -141,21 +141,23 @@ func (c *Client) Poll(ctx context.Context, deviceCode string) (out proto.PollAns
 	return out, err
 }
 
-func (c *Client) Sync(ctx context.Context, known, agents []string) (out proto.SyncAnswer, err error) {
-	if known == nil {
-		known = []string{}
+// Sync tells what is here. Known and Agents are never sent as null.
+func (c *Client) Sync(ctx context.Context, in proto.SyncRequest) (out proto.SyncAnswer, err error) {
+	in.HelperVersion, in.Parallel = Version, true
+	if in.Known == nil {
+		in.Known = []string{}
 	}
-	if agents == nil {
-		agents = []string{}
+	if in.Agents == nil {
+		in.Agents = []string{}
 	}
-	_, err = c.call(ctx, "/agent/v1/sync", proto.SyncRequest{HelperVersion: Version, Known: known, Agents: agents}, &out)
+	_, err = c.call(ctx, "/agent/v1/sync", in, &out)
 	return out, err
 }
 
-// Claim answers nil when nothing waits for this computer.
-func (c *Client) Claim(ctx context.Context) (*proto.ClaimAnswer, error) {
+// Claim answers nil when nothing waits for this computer. have are the runs it works on.
+func (c *Client) Claim(ctx context.Context, have []string) (*proto.ClaimAnswer, error) {
 	var out proto.ClaimAnswer
-	found, err := c.call(ctx, "/agent/v1/claim", nil, &out)
+	found, err := c.call(ctx, "/agent/v1/claim", proto.ClaimRequest{Have: have}, &out)
 	if err != nil || !found {
 		return nil, err
 	}

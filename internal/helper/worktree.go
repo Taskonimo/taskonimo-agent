@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,6 +46,36 @@ type Copy struct {
 	Branch string `json:"branch"`
 }
 
+// repositories let one change of the copies of a repository happen at a time: two at once would meet at
+// Git's lock files, and could choose the same name for a branch.
+var repositories sync.Map // of chan struct{}, by the folder of Git
+
+func repository(ctx context.Context, folder string) (chan struct{}, error) {
+	dir, err := git(ctx, folder, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return nil, err
+	}
+	turn, _ := repositories.LoadOrStore(dir, make(chan struct{}, 1))
+	return turn.(chan struct{}), nil
+}
+
+// enter waits for the turn in the repository of a folder.
+func enter(ctx context.Context, folder string) (leave func(), err error) {
+	turn, err := repository(ctx, folder)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// errBusy: a copy of the same repository is being made.
+var errBusy = errors.New("the repository is in use")
+
 // PrepareCopy makes the copy of a run, or finds the one made before.
 func (h Home) PrepareCopy(ctx context.Context, old Copy, folder, projectKey, taskKey, run string) (Copy, error) {
 	if info, err := os.Stat(folder); err != nil || !info.IsDir() {
@@ -54,6 +85,11 @@ func (h Home) PrepareCopy(ctx context.Context, old Copy, folder, projectKey, tas
 	if err != nil {
 		return old, &failure{"not_a_repository", err.Error()}
 	}
+	leave, err := enter(ctx, folder)
+	if err != nil {
+		return old, &failure{"copy_failed", err.Error()}
+	}
+	defer leave()
 	if old.Root != "" {
 		if _, err := git(ctx, old.Root, "rev-parse", "--git-dir"); err == nil {
 			return old, nil
@@ -191,8 +227,20 @@ func copyFile(from, to string) error {
 }
 
 // RemoveCopy removes a copy that holds nothing uncommitted; its branch always stays. It says whether
-// the copy is gone.
-func RemoveCopy(ctx context.Context, c Copy) bool {
+// the copy is gone. It does not wait for its turn: errBusy means that it has to be tried later.
+func RemoveCopy(ctx context.Context, c Copy) (gone bool, err error) {
+	if turn, err := repository(ctx, c.Folder); err == nil { // else the project is gone, and git says so below
+		select {
+		case turn <- struct{}{}:
+			defer func() { <-turn }()
+		default:
+			return false, errBusy
+		}
+	}
+	return removeCopy(ctx, c), nil
+}
+
+func removeCopy(ctx context.Context, c Copy) bool {
 	if _, err := os.Stat(c.Root); errors.Is(err, fs.ErrNotExist) {
 		_, _ = git(ctx, c.Folder, "worktree", "prune")
 		return true

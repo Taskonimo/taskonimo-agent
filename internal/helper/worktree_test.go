@@ -7,12 +7,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 const (
 	runA = "5f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c01"
 	runB = "6f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c02"
+	runC = "7f0c1a52-6f8e-4d0a-9a55-0d8a3a1b9c03"
 )
 
 func sh(t *testing.T, dir, script string) string {
@@ -160,12 +163,59 @@ func TestRemoveCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			sh(t, c.Root, tc.do)
-			gone := RemoveCopy(ctx, c)
+			gone, err := RemoveCopy(ctx, c)
+			if err != nil {
+				t.Error(err)
+			}
 			_, statErr := os.Stat(c.Root)
 			if gone != tc.gone || errors.Is(statErr, os.ErrNotExist) != tc.gone {
 				t.Errorf("gone %v, want %v", gone, tc.gone)
 			}
 			sh(t, dir, "git rev-parse --verify "+c.Branch)
 		})
+	}
+}
+
+// TestCopiesAtTheSameMoment: runs that begin together in one repository each get a copy and a branch of
+// their own, and a copy is not removed meanwhile.
+func TestCopiesAtTheSameMoment(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	ctx := context.Background()
+	const n = 8
+	copies, errs := make([]Copy, n), make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			copies[i], errs[i] = h.PrepareCopy(ctx, Copy{}, filepath.Join(repo, "packages"), "WEB", "WEB-42", newID())
+		})
+	}
+	wg.Wait()
+	branches := map[string]bool{}
+	for i, c := range copies {
+		if errs[i] != nil {
+			t.Errorf("%d: %v", i, errs[i])
+			continue
+		}
+		branches[c.Branch] = true
+	}
+	if len(branches) != n {
+		t.Errorf("%d branches: %v", len(branches), branches)
+	}
+
+	leave, err := enter(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := RemoveCopy(ctx, copies[0]); gone || !errors.Is(err, errBusy) {
+		t.Errorf("removed while another copy is made: %v %v", gone, err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := enter(short, copies[1].Work); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("waiting goes on after the run was stopped: %v", err)
+	}
+	leave()
+	if gone, err := RemoveCopy(ctx, copies[0]); !gone || err != nil {
+		t.Errorf("%v %v", gone, err)
 	}
 }

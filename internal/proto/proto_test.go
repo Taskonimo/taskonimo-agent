@@ -16,7 +16,7 @@ func TestExamples(t *testing.T) {
 	types := map[string]any{
 		"connect-request": ConnectRequest{}, "connect-answer": ConnectAnswer{},
 		"poll-request": PollRequest{}, "poll-answer-pending": PollAnswer{}, "poll-answer-approved": PollAnswer{},
-		"sync-request": SyncRequest{}, "sync-answer": SyncAnswer{}, "claim-answer": ClaimAnswer{},
+		"sync-request": SyncRequest{}, "sync-answer": SyncAnswer{}, "claim-request": ClaimRequest{}, "claim-answer": ClaimAnswer{},
 		"progress-request": ProgressRequest{}, "progress-answer": ProgressAnswer{},
 		"finish-request-waiting": FinishRequest{}, "finish-request-ready": FinishRequest{}, "finish-request-failed": FinishRequest{},
 		"finish-answer": FinishAnswer{}, "error-answer": ErrorAnswer{},

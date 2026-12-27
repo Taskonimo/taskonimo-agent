@@ -34,9 +34,10 @@ revoke it on the page "AI agents" at any time.
 | Command | Does |
 |---|---|
 | `taskonimo-agent connect --server URL` | connects the project in the current folder |
-| `taskonimo-agent status` | shows the connection, the projects, the agents and the current task |
+| `taskonimo-agent status` | shows the connection, the projects, the agents and the current tasks |
 | `taskonimo-agent enable AGENT` | lets an agent do your tasks on this computer |
 | `taskonimo-agent disable AGENT` | no longer lets it |
+| `… enable AGENT --project`, `… disable AGENT --project` | the same, only for the project in the current folder |
 | `taskonimo-agent run` | works in the foreground |
 | `taskonimo-agent disconnect` | stops the service and forgets the connection |
 
@@ -72,7 +73,45 @@ you accept that, for example on a separate computer or in a container.
 - `ownMcpServers`: `true` lets Claude Code and Codex use the MCP servers you set up in them. `false` by default, because
   the agent works unattended and reads text written by other people. The other agents always use their own servers too.
 - `model`: the model of Claude Code; empty means your own default. The other agents use the model you chose in them.
+  A role in Taskonimo may name another model.
 - `agents`: what `enable` and `disable` wrote.
+- `projects`: the same four settings for one project, by its folder. What is not there is as on the whole computer:
+
+  ```json
+  "projects": {"/home/ada/code/web": {"permissionMode": "acceptEdits", "agents": {"opencode": {"enabled": true}}}}
+  ```
+
+A change counts from the next turn of an agent, without a restart. `enable AGENT --project` and
+`disable AGENT --project`, run in the folder of a project, write `projects` for you. `disable AGENT` without `--project`
+switches the agent off for every project. `status` names the entries of `projects` that belong to no connected project.
+
+## Several agents at once
+
+In Taskonimo, on the page "AI agents", you set how many agents may work at the same time in each project, and in which
+roles. One program does it all: do not install a second one. Every task has its own copy of the project and its own
+branch. The agents share your accounts with them, so the limits of a subscription are used up faster, and each needs
+memory of its own.
+
+What the copies share is the rest of the computer: ports, databases, caches outside the project. Every agent, and every
+command it starts, has the variable `TASKONIMO_PLACE`: a number from 1 that no other agent has at that moment on this
+computer. Let the scripts of your project use it:
+
+```sh
+PORT=$((8080 + ${TASKONIMO_PLACE:-0}))
+createdb "test_${TASKONIMO_PLACE:-0}"
+```
+
+## Model and reasoning level
+
+A role in Taskonimo can name them. The agent gets exactly these, and a turn ends with an error that names the value when
+the agent does not have it. What cannot be seen from here:
+
+- Claude Code lowers a level its model does not have to the next one below.
+- For a role with a model Claude Code does not use the `fallbackModel` of your settings, and does not go on with another
+  model when a safety check flags a request: the turn ends with an error instead.
+- Kiro does not say whether its model uses the level.
+- Muse Code takes a model but no level.
+- "Open in terminal" opens the conversation with the model you use yourself.
 
 ## Questions and permissions
 

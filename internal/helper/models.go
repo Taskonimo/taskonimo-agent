@@ -1,0 +1,199 @@
+package helper
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
+)
+
+// The lists of models are a help for the person who makes a role. The agent has the last word: a list may
+// be old, and a model that is not in it may work.
+
+const maxModels = 200
+
+func codexModels(ctx context.Context, run runner) ([]proto.Model, error) {
+	out, err := run(ctx, "debug", "models")
+	if err != nil {
+		return nil, err
+	}
+	var all struct {
+		Models []struct {
+			ID         string `json:"slug"`
+			Visibility string `json:"visibility"`
+			Levels     []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(out), &all); err != nil {
+		return nil, err
+	}
+	var models []proto.Model
+	for _, m := range all.Models {
+		if m.Visibility == "hide" {
+			continue
+		}
+		model := proto.Model{ID: m.ID, Efforts: []string{}}
+		for _, l := range m.Levels {
+			model.Efforts = append(model.Efforts, l.Effort)
+		}
+		models = append(models, model)
+	}
+	return models, nil
+}
+
+// kiroEfforts are those of "kiro-cli acp --help". It takes any other word too and says nothing.
+var kiroEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+
+func kiroModels(ctx context.Context, run runner) ([]proto.Model, error) {
+	out, err := run(ctx, "chat", "--list-models", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	var all struct {
+		Models []struct {
+			ID string `json:"model_id"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(out), &all); err != nil {
+		return nil, err
+	}
+	var models []proto.Model
+	for _, m := range all.Models {
+		models = append(models, proto.Model{ID: m.ID, Efforts: kiroEfforts})
+	}
+	return models, nil
+}
+
+var antigravityModel = regexp.MustCompile(`(?m)^([a-z0-9][a-z0-9.-]*?)(?:-(low|medium|high|xhigh))?\t`)
+
+// antigravityModels: the command names every model with every level (gemini-x-high), a session takes the
+// two apart.
+func antigravityModels(ctx context.Context, run runner) (models []proto.Model, err error) {
+	out, err := run(ctx, "models")
+	for _, m := range antigravityModel.FindAllStringSubmatch(out, -1) {
+		i := slices.IndexFunc(models, func(x proto.Model) bool { return x.ID == m[1] })
+		if i < 0 {
+			models, i = append(models, proto.Model{ID: m[1], Efforts: []string{}}), len(models)
+		}
+		if m[2] != "" {
+			models[i].Efforts = append(models[i].Efforts, m[2])
+		}
+	}
+	return models, err
+}
+
+var grokModel = regexp.MustCompile(`(?m)^\s+(?:[*-]\s+)?(grok[\w.:-]*)(?:\s|$)`)
+
+func grokModels(ctx context.Context, run runner) (models []proto.Model, err error) {
+	out, err := run(ctx, "models")
+	_, list, _ := strings.Cut(out, "Available models:")
+	for _, m := range grokModel.FindAllStringSubmatch(list, -1) {
+		models = append(models, proto.Model{ID: m[1], Efforts: []string{}})
+	}
+	return models, err
+}
+
+var openCodeModel = regexp.MustCompile(`(?m)^[\w.-]+/[\w./:@-]+$`)
+
+// openCodeModels asks a private server of OpenCode: the command alone would leave a service running.
+func openCodeModels(ctx context.Context, run runner) (models []proto.Model, err error) {
+	out, err := run(ctx, "models", "--standalone")
+	for _, id := range openCodeModel.FindAllString(out, -1) {
+		models = append(models, proto.Model{ID: id, Efforts: []string{}})
+	}
+	return models, err
+}
+
+// offer is what an agent said about its models.
+type offer struct {
+	program string
+	version time.Time // when the program's file changed
+	asked   time.Time
+	models  []proto.Model
+	told    bool // the server knows
+}
+
+// stale: another version of the program, or a day later. Without an answer it is asked again in an hour.
+func (o offer) stale(program string, version time.Time) bool {
+	wait := 24 * time.Hour
+	if o.models == nil {
+		wait = time.Hour
+	}
+	return o.program != program || !o.version.Equal(version) || time.Since(o.asked) > wait
+}
+
+// ask asks the agents whose lists are not known, all at once, and answers what they said. nil: there is
+// nothing to ask.
+func ask(ctx context.Context, path string, agents []Found, known map[string]offer) func() map[string]offer {
+	due := map[string]offer{}
+	var who []Found
+	for _, f := range agents {
+		if !f.Ready() || f.models == nil {
+			continue
+		}
+		info, err := os.Stat(f.Program)
+		if err != nil || !known[f.Code].stale(f.Program, info.ModTime()) {
+			continue
+		}
+		due[f.Code] = offer{program: f.Program, version: info.ModTime(), asked: time.Now()}
+		who = append(who, f)
+	}
+	if len(who) == 0 {
+		return nil
+	}
+	return func() map[string]offer {
+		ctx, cancel := context.WithTimeout(ctx, checkTime)
+		defer cancel()
+		said := make([][]proto.Model, len(who))
+		var wg sync.WaitGroup
+		for i, f := range who {
+			wg.Go(func() {
+				if models, err := f.models(ctx, runnerOf(f.Program, path)); err == nil {
+					said[i] = models[:min(len(models), maxModels)]
+				}
+			})
+		}
+		wg.Wait()
+		for i, f := range who {
+			o := due[f.Code]
+			o.models = said[i]
+			due[f.Code] = o
+		}
+		return due
+	}
+}
+
+// heard takes what the agents said and tells whether the server has to know. An agent that says nothing
+// today keeps the list it gave before.
+func heard(known, said map[string]offer) (news bool) {
+	for code, o := range said {
+		before := known[code]
+		if len(o.models) == 0 {
+			o.models = before.models
+		}
+		o.told = before.told && reflect.DeepEqual(before.models, o.models)
+		known[code] = o
+		news = news || (!o.told && len(o.models) > 0)
+	}
+	return news
+}
+
+// untold are the lists the server does not know yet.
+func untold(known map[string]offer) map[string][]proto.Model {
+	lists := map[string][]proto.Model{}
+	for code, o := range known {
+		if !o.told && len(o.models) > 0 {
+			lists[code] = o.models
+		}
+	}
+	return lists
+}

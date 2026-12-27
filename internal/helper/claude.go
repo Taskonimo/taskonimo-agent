@@ -6,7 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 )
 
 // claude runs Claude Code with `claude -p`: one process for a turn, the prompt on stdin, one JSON
@@ -20,13 +23,53 @@ func (claude) command(t Turn) (args, env []string, stdin string, err error) {
 	if !t.Config.OwnMCPServers {
 		args = append(args, "--strict-mcp-config")
 	}
-	if t.Config.Model != "" {
+	// What stands above the person's own settings for this turn: without it Claude Code would go on with
+	// another model or level than the role names, and not say so.
+	settings := map[string]any{}
+	switch {
+	case t.Model != "":
+		args, env = append(args, "--model", t.Model), []string{"CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1"}
+		settings["fallbackModel"], settings["switchModelsOnFlag"] = []string{}, false
+	case t.Config.Model != "":
 		args = append(args, "--model", t.Config.Model)
 	}
-	if t.Conversation != "" {
-		return append(args, "--resume", t.Conversation), nil, t.Prompt, nil
+	if t.Effort != "" {
+		if !slices.Contains(claudeEfforts(t), t.Effort) {
+			return nil, nil, "", &failure{noEffort, t.Effort}
+		}
+		args = append(args, "--effort", t.Effort)
+		env = append(env, claudeLevel+"="+t.Effort)
+		settings["env"] = map[string]string{claudeLevel: t.Effort} // else the one in the person's settings counts
 	}
-	return append(args, "--session-id", t.Run), nil, t.Prompt, nil
+	if len(settings) > 0 {
+		raw, err := json.Marshal(settings)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		args = append(args, "--settings", string(raw))
+	}
+	if t.Conversation != "" {
+		return append(args, "--resume", t.Conversation), env, t.Prompt, nil
+	}
+	return append(args, "--session-id", t.Run), env, t.Prompt, nil
+}
+
+// claudeLevel is a variable that counts more than --effort.
+const claudeLevel = "CLAUDE_CODE_EFFORT_LEVEL"
+
+var claudeEffort = regexp.MustCompile(`--effort <[^>]*>[^()]*\(([^)]*)\)`)
+
+// claudeEfforts are the levels this version of Claude Code has, by its own help. One it does not know it
+// only warns about, and then uses its default.
+func claudeEfforts(t Turn) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), checkTime)
+	defer cancel()
+	help, err := runnerOf(t.Program, t.Path)(ctx, "--help")
+	m := claudeEffort.FindStringSubmatch(help)
+	if err != nil || m == nil {
+		return nil
+	}
+	return strings.FieldsFunc(m[1], func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 }
 
 type claudeLine struct {
