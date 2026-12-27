@@ -23,10 +23,13 @@ func (claude) command(t Turn) (args, env []string, stdin string, err error) {
 	if !t.Config.OwnMCPServers {
 		args = append(args, "--strict-mcp-config")
 	}
+	// What stands above the person's own settings for this turn: without it Claude Code would go on with
+	// another model or level than the role names, and not say so.
+	settings := map[string]any{}
 	switch {
 	case t.Model != "":
-		// Without this it would go on with another model when the account does not have the chosen one.
 		args, env = append(args, "--model", t.Model), []string{"CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK=1"}
+		settings["fallbackModel"], settings["switchModelsOnFlag"] = []string{}, false
 	case t.Config.Model != "":
 		args = append(args, "--model", t.Config.Model)
 	}
@@ -35,12 +38,24 @@ func (claude) command(t Turn) (args, env []string, stdin string, err error) {
 			return nil, nil, "", &failure{noEffort, t.Effort}
 		}
 		args = append(args, "--effort", t.Effort)
+		env = append(env, claudeLevel+"="+t.Effort)
+		settings["env"] = map[string]string{claudeLevel: t.Effort} // else the one in the person's settings counts
+	}
+	if len(settings) > 0 {
+		raw, err := json.Marshal(settings)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		args = append(args, "--settings", string(raw))
 	}
 	if t.Conversation != "" {
 		return append(args, "--resume", t.Conversation), env, t.Prompt, nil
 	}
 	return append(args, "--session-id", t.Run), env, t.Prompt, nil
 }
+
+// claudeLevel is a variable that counts more than --effort.
+const claudeLevel = "CLAUDE_CODE_EFFORT_LEVEL"
 
 var claudeEffort = regexp.MustCompile(`--effort <[^>]*>[^()]*\(([^)]*)\)`)
 

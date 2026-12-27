@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,6 +194,9 @@ func (s Setup) Switch(ctx context.Context, code string, on, project bool) error 
 			return err
 		}
 		where, option = "for the project in "+printable(folder), " --project"
+		if key, ok := c.keyOf(folder); ok {
+			folder = key
+		}
 		p := c.Projects[folder]
 		if p.Agents == nil {
 			p.Agents = map[string]AgentConfig{}
@@ -207,6 +211,11 @@ func (s Setup) Switch(ctx context.Context, code string, on, project bool) error 
 			c.Agents = map[string]AgentConfig{}
 		}
 		c.Agents[a.Code] = AgentConfig{Enabled: &on}
+		for _, p := range c.Projects { // "no more tasks on this computer" is meant for every project
+			if !on {
+				delete(p.Agents, a.Code)
+			}
+		}
 	}
 	if err := s.Home.SaveConfig(c); err != nil {
 		return err
@@ -228,7 +237,7 @@ func (s Setup) connected(ctx context.Context, c Config) (string, error) {
 	if problem != "" {
 		return "", s.refuse("%s", problem)
 	}
-	if _, ok := c.Projects[folder]; ok { // so that an agent can be switched off without a connection too
+	if _, ok := c.keyOf(folder); ok { // so that an agent can be switched off without a connection too
 		return folder, nil
 	}
 	if c.Token == "" {
@@ -253,7 +262,8 @@ func (s Setup) connected(ctx context.Context, c Config) (string, error) {
 
 // differences tells what the settings of a project change, "" for nothing.
 func (c Config) differences(folder string) string {
-	p := c.Projects[folder]
+	key, _ := c.keyOf(folder)
+	p := c.Projects[key]
 	var all []string
 	if p.PermissionMode != "" {
 		all = append(all, "permission mode "+p.PermissionMode)
@@ -391,11 +401,18 @@ func (s Setup) Status(ctx context.Context) error {
 	if slices.Contains(ready(agents), "claude") {
 		s.say("Permission mode of Claude Code: %s (change it in %s)", c.PermissionMode, s.Home.path("config.json"))
 	}
+	unused := maps.Clone(c.Projects)
 	for _, l := range answer.Links {
 		s.say("    %s — %s", printable(l.Project.Name), printable(l.Folder))
 		if own := c.differences(l.Folder); own != "" {
 			s.say("        only here: %s", own)
 		}
+		if key, ok := c.keyOf(l.Folder); ok {
+			delete(unused, key)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(unused)) {
+		s.say("The settings for %s in %s count for no project: no connected one is in that folder.", printable(key), s.Home.path("config.json"))
 	}
 	var keys []string
 	for _, run := range answer.AtWork() {

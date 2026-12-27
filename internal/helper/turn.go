@@ -101,6 +101,7 @@ type stream struct {
 	failed    bool            // … with an error
 	said      string          // the error
 	lacks     string          // the code of the failure when it does not have the model or level the role names
+	why       string          // what it said about that, for the log
 	answer    json.RawMessage // the answer of an agent that keeps to the schema
 	messages  []string        // what the others said, oldest first
 }
@@ -267,7 +268,7 @@ wait:
 		s.failed, s.said = true, log // it did not even begin, and said why
 	}
 	o := s.outcome(t.Agent, err, silent, t.Silence)
-	o.Log = stderr.String()
+	o.Log = strings.TrimSpace(stderr.String() + "\n" + s.why)
 	if o.Failure == "agent_error" {
 		if code, value := t.lacking(s.said); code != "" {
 			o.Failure, o.Detail, o.Log = code, value, strings.TrimSpace(o.Log+"\n"+s.said)

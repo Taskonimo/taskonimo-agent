@@ -388,6 +388,14 @@ func TestProjectSwitch(t *testing.T) {
 	if !strings.Contains(s.bodies, `"agents":["claude","opencode"]`) || strings.Contains(s.bodies, "linkAgents") {
 		t.Errorf("sent %s", s.bodies)
 	}
+	c.Projects["/nowhere"] = ProjectConfig{}
+	if err := h.SaveConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := setup.Status(ctx); err != nil || !strings.Contains(b.String(), "The settings for /nowhere in ") || strings.Contains(b.String(), "The settings for "+repo) {
+		t.Errorf("status: %v %s", err, b.String())
+	}
 	// Known already: this works without a connection too.
 	s.Close()
 	if err := setup.Switch(ctx, "opencode", false, true); err != nil {
@@ -395,5 +403,52 @@ func TestProjectSwitch(t *testing.T) {
 	}
 	if c, _ := h.LoadConfig(); c.In(repo).allowed(openCode) {
 		t.Errorf("%+v", c)
+	}
+}
+
+// TestDisableEverywhere: switched off on the computer, an agent does no task of a project either that had
+// it switched on.
+func TestDisableEverywhere(t *testing.T) {
+	h, on := newHome(t), true
+	c := Config{Projects: map[string]ProjectConfig{"/p": {Model: new(string), Agents: map[string]AgentConfig{"opencode": {Enabled: &on}, "kiro": {Enabled: &on}}}}}
+	if err := h.SaveConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	setup := Setup{Home: h, Out: io.Discard, Program: "/bin/taskonimo-agent"}
+	openCode, _ := agentOf("opencode")
+	kiro, _ := agentOf("kiro")
+	if err := setup.Switch(context.Background(), "opencode", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := h.LoadConfig(); c.In("/p").allowed(openCode) || c.allowedSomewhere(openCode) || !c.In("/p").allowed(kiro) || c.Projects["/p"].Model == nil {
+		t.Errorf("%+v", c)
+	}
+}
+
+// TestProjectByHand: a person writes the folder of a project as they are used to, and "status" tells
+// about one that belongs to no project.
+func TestProjectByHand(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", filepath.Dir(repo))
+	off := false
+	openCode, _ := agentOf("opencode")
+	for _, key := range []string{repo, repo + "/", link, "~/" + filepath.Base(repo)} {
+		c := Config{PermissionMode: "auto", Projects: map[string]ProjectConfig{key: {PermissionMode: "plan"}, "/nowhere": {}}}
+		if got := c.In(repo).PermissionMode; got != "plan" || c.differences(repo) == "" || c.In("/other").PermissionMode != "auto" {
+			t.Errorf("%s: %q", key, got)
+		}
+		if err := h.SaveConfig(c); err != nil {
+			t.Fatal(err)
+		}
+		if err := (Setup{Home: h, Out: io.Discard, Folder: repo}).Switch(context.Background(), "opencode", off, true); err != nil {
+			t.Error(err)
+		}
+		if c, _ := h.LoadConfig(); len(c.Projects) != 2 || c.Projects[key].Agents["opencode"].Enabled == nil || c.In(repo).allowed(openCode) {
+			t.Errorf("%s: written elsewhere: %+v", key, c.Projects)
+		}
 	}
 }

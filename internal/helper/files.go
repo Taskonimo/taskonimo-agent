@@ -9,6 +9,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -63,10 +65,11 @@ type ProjectConfig struct {
 
 // In is the config that counts for the project in a folder.
 func (c Config) In(folder string) Config {
-	p, ok := c.Projects[folder]
+	key, ok := c.keyOf(folder)
 	if !ok {
 		return c
 	}
+	p := c.Projects[key]
 	if p.PermissionMode != "" {
 		c.PermissionMode = p.PermissionMode
 	}
@@ -81,6 +84,34 @@ func (c Config) In(folder string) Config {
 	maps.Copy(agents, p.Agents)
 	c.Agents = agents
 	return c
+}
+
+// keyOf is the key under which Projects has a folder. A person may have written it by hand: with a slash
+// at the end, with "~", or through a link.
+func (c Config) keyOf(folder string) (key string, ok bool) {
+	if _, ok := c.Projects[folder]; ok {
+		return folder, true
+	}
+	place := realFolder(folder)
+	for _, key := range slices.Sorted(maps.Keys(c.Projects)) {
+		if realFolder(key) == place {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+func realFolder(name string) string {
+	if rest, ok := strings.CutPrefix(name, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			name = filepath.Join(home, rest)
+		}
+	}
+	name = filepath.Clean(name)
+	if real, err := filepath.EvalSymlinks(name); err == nil {
+		return real
+	}
+	return name
 }
 
 // LoadConfig answers an empty config with the defaults when there is none yet.

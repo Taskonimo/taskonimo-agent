@@ -189,7 +189,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &in)
 		s.agents = in.Agents
 		s.asked = append(s.asked, in)
-		out := proto.SyncAnswer{Links: s.links, Claimable: len(s.working) < max(s.places, 1) && len(s.queue) > 0, Ended: []string{}}
+		out := proto.SyncAnswer{Links: s.links, Claimable: (s.old || len(s.working) < max(s.places, 1)) && len(s.queue) > 0, Ended: []string{}}
 		if len(s.working) > 0 {
 			out.Working = &s.working[0]
 		}

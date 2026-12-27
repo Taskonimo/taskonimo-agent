@@ -239,6 +239,28 @@ func (o acpOption) is(value string) bool {
 	return json.Unmarshal(o.Now, &now) == nil && now == value
 }
 
+// offers: the value is one the agent named itself. They may stand in groups.
+func (o acpOption) offers(value string) bool {
+	var all []struct {
+		Value   string `json:"value"`
+		Options []struct {
+			Value string `json:"value"`
+		} `json:"options"`
+	}
+	_ = json.Unmarshal(o.Options, &all)
+	for _, v := range all {
+		if v.Value == value {
+			return true
+		}
+		for _, in := range v.Options {
+			if in.Value == value {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *acpSession) option(category string) *acpOption {
 	i := slices.IndexFunc(s.Options, func(o acpOption) bool { return o.Category == category })
 	if i < 0 {
@@ -266,9 +288,11 @@ func (c *acpTalk) set(session string, s *acpSession, category, value, lacks stri
 	case o != nil:
 		var after acpSession
 		if !c.call("session/set_config_option", map[string]any{"sessionId": session, "configId": o.ID, "value": value}, &after) {
-			if !c.s.ended || c.s.signedOut { // it is gone, or has another reason
+			// It is gone, or has another reason than the value.
+			if !c.s.ended || c.s.signedOut || o.offers(value) || limit.MatchString(c.s.said) {
 				return false
 			}
+			c.s.why = c.s.said
 			break
 		}
 		if after.Options == nil {

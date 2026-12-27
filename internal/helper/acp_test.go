@@ -115,6 +115,10 @@ func fakeACP(traits []string) {
 				level = "low"
 			}
 			switch {
+			case is("broken"):
+				send(`"id":%d,"error":{"code":-32603,"message":"Internal error"}`, m.ID)
+			case is("nolimit"):
+				send(`"id":%d,"error":{"code":-32603,"message":"You have hit your usage limit"}`, m.ID)
 			case !is("choice"):
 				answer(`{}`)
 			case known:

@@ -27,6 +27,9 @@ import (
 // server named taskonimo into the settings of the project. ENABLED=1 is the person's "enable" of an agent
 // without its own protection here.
 //
+// MODEL and EFFORT are what a role names. With REFUSED=model_unavailable or REFUSED=effort_unavailable the
+// agent does not have it: the turn has to fail with that code and the value, before anything is done.
+//
 //	AGENT=codex go test -tags real -count=1 -v -run TestRealAgent ./internal/helper
 func TestRealAgent(t *testing.T) {
 	agent := anyAgent(os.Getenv("AGENT"))
@@ -95,6 +98,7 @@ func TestRealAgent(t *testing.T) {
 	}
 	conversation, enabled := "", os.Getenv("ENABLED") != ""
 	turn := Turn{
+		Model: os.Getenv("MODEL"), Effort: os.Getenv("EFFORT"),
 		Agent: agent, Program: program, Path: os.Getenv("PATH"), Copy: place, Run: runA, MCP: access,
 		Config: Config{PermissionMode: "auto", Agents: map[string]AgentConfig{agent.Code: {Enabled: &enabled}}}, Silence: 3 * time.Minute, Grace: 5 * time.Second,
 		Instructions: "You work on a task from Taskonimo, and nobody watches you work. The tools of Taskonimo are in the MCP server \"taskonimo\". Do not push.",
@@ -110,6 +114,13 @@ func TestRealAgent(t *testing.T) {
 	o := turn.Do(context.Background())
 	t.Logf("calls of Taskonimo: %d, of the person's own server: %d", called, foreign)
 	t.Logf("%.0fs, conversation %s: %+v", time.Since(began).Seconds(), conversation, o)
+	if code := os.Getenv("REFUSED"); code != "" {
+		value := map[string]string{noModel: turn.Model, noEffort: turn.Effort}[code]
+		if o.Failure != code || o.Detail != value || called > 0 || sh(t, place.Work, "cat greet.txt; git status --short") != "hello" {
+			t.Errorf("not refused as it should be; calls of Taskonimo: %d", called)
+		}
+		return
+	}
 	if o.Status != proto.Waiting || len(o.Options) < 2 || called == 0 {
 		t.Errorf("the first turn; calls of Taskonimo: %d", called)
 	}

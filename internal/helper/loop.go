@@ -265,6 +265,11 @@ func (h *Helper) step(ctx context.Context) error {
 	if !missing && !s.Claimable {
 		return nil
 	}
+	if s.Runs == nil && len(h.jobs) > 0 {
+		// An older server says so for every task that waits, and a claim would give the one at work again,
+		// with a new token in place of the one its agent uses.
+		return nil
+	}
 	for {
 		c, err := h.Client.Claim(ctx, slices.Sorted(maps.Keys(h.jobs)))
 		if err != nil || c == nil {

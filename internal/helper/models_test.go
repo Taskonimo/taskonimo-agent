@@ -134,7 +134,7 @@ func TestStaleModels(t *testing.T) {
 const claudeHelp = `if [ "$1" = --help ]; then echo "  --effort <level>    Effort level for the current session
                       (low, medium, high, xhigh, max)
   --environment <id>  Create (nope)"; exit; fi
-echo "$@" > args; echo "$CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK" > env; cat > /dev/null
+echo "$@" > args; echo "$CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK$CLAUDE_CODE_EFFORT_LEVEL" > env; cat > /dev/null
 `
 
 func failing(text string) string {
@@ -144,16 +144,18 @@ func failing(text string) string {
 // TestClaudeChoice: the model and level of a role go to Claude Code, before those of the computer, and
 // what it does not have ends the turn with its name.
 func TestClaudeChoice(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_EFFORT_LEVEL", "low") // the person's own: it counts more than --effort
 	turn := turnOf(t, claudeHelp+initLine+"\n"+result(answerDone))
 	turn.Model, turn.Effort, turn.Config.Model = "opus", "xhigh", "haiku"
 	o := turn.Do(context.Background())
 	args, env := sh(t, turn.Copy.Work, "cat args"), sh(t, turn.Copy.Work, "cat env")
-	if o.Status != proto.Ready || !strings.Contains(args, "--model opus --effort xhigh") || strings.Contains(args, "haiku") || env != "1" {
+	if o.Status != proto.Ready || !strings.Contains(args, "--model opus --effort xhigh") || strings.Contains(args, "haiku") || env != "1xhigh" ||
+		!strings.Contains(args, `--settings {"env":{"CLAUDE_CODE_EFFORT_LEVEL":"xhigh"},"fallbackModel":[],"switchModelsOnFlag":false}`) {
 		t.Errorf("%+v\n%s\n%q", o, args, env)
 	}
 	turn.Model, turn.Effort = "", ""
 	turn.Do(context.Background())
-	if args, env := sh(t, turn.Copy.Work, "cat args"), sh(t, turn.Copy.Work, "cat env"); !strings.Contains(args, "--model haiku") || strings.Contains(args, "--effort") || env != "" {
+	if args, env := sh(t, turn.Copy.Work, "cat args"), sh(t, turn.Copy.Work, "cat env"); !strings.Contains(args, "--model haiku") || strings.Contains(args, "--effort") || strings.Contains(args, "--settings") || env != "low" {
 		t.Errorf("without a role: %s %q", args, env)
 	}
 
@@ -225,6 +227,9 @@ func TestACPChoice(t *testing.T) {
 		{kiro, "list load", "glm-5", "", "", "", `"modelId":"glm-5"`, ""},
 		{kiro, "list", "nope", "", noModel, "nope", "", "session/set_model"},
 		{kiro, "list", "", "nope", noEffort, "nope", "", "initialize"},
+		{acp{}, "choice broken", "big", "", "agent_error", "Internal error", "", "session/prompt"}, // it has it, and could not
+		{acp{}, "choice broken", "nope", "", noModel, "nope", "", "session/prompt"},
+		{acp{}, "choice nolimit", "nope", "", "usage_limit", "You have hit your usage limit", "", "session/prompt"},
 		{acp{}, "choice signedout", "big", "", "not_signed_in", "Fake is not signed in on this computer.", "", "session/prompt"},
 	} {
 		turn, _, _ := acpTurn(t, c.d, c.traits)
