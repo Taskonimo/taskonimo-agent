@@ -34,7 +34,7 @@ type fakeServer struct {
 	places       int      // how many may work at once; 0 is 1
 	old          bool     // a server that knows only one run
 	asked        []proto.SyncRequest
-	askModels    bool // the person wants the lists again
+	askModels    bool     // the person wants the lists again
 	askedAtClaim int      // how many of them came before the first claim
 	claims       []string // the runs a claim said it has, joined
 	reports      int
