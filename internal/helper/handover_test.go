@@ -335,6 +335,27 @@ func TestInnerRepositories(t *testing.T) {
 	if gone, _ := RemoveCopy(ctx, a, chainA); gone {
 		t.Error("the copy with a submodule was removed")
 	}
+
+	// Removed on one computer, it goes on the other one too, unless it holds something of its own there.
+	sh(t, b.Root, `git add dep; git commit -qm two; git rm -q dep; git commit -qm "no dep"`)
+	gone := handOver(t, b)
+	sh(t, a.Root, `echo mine > dep/mine`)
+	if _, _, err := strong.take(a, runA, gone, b.Branch); err != nil || sh(t, a.Root, `cat dep/mine`) != "mine" {
+		t.Errorf("a submodule with changes: %v", err)
+	}
+	refused(a, "dep is a Git repository of its own")
+	sh(t, a.Root, `rm -rf dep; git checkout -q HEAD~1 -- dep .gitmodules; git submodule --quiet update --init; git commit -qm again`)
+	if b, _, err = weak.take(b, runB, handOver(t, a), a.Branch); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, b.Root, `git rm -q dep; git commit -qm "no dep"`)
+	if _, _, err := strong.take(a, runA, handOver(t, b), b.Branch); err != nil {
+		t.Fatal(err)
+	}
+	if got := sh(t, a.Root, `ls; git status --porcelain`); got != "a.txt\npackages" {
+		t.Errorf("after the submodule was removed:\n%s", got)
+	}
+	handOver(t, a)
 }
 
 // TestOffItsBranch: on no branch the commits of the task would be missing on the other computer.
@@ -365,7 +386,7 @@ func TestRefusedPush(t *testing.T) {
 	sh(t, c.Root, `echo two > a.txt`)
 	sh(t, remote, `printf '#!/bin/sh\necho too large >&2\nexit 1\n' > hooks/pre-receive; chmod +x hooks/pre-receive`)
 	commit, err := c.HandOver(ctx, chainA)
-	if commit != "" || err == nil || !strings.Contains(err.Error(), "too large") || strings.Contains(err.Error(), remote) {
+	if commit != "" || err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("%q, %v", commit, err)
 	}
 	if gone, err := RemoveCopy(ctx, c, chainA); gone || err != nil || wasHanded(ctx, s.folder, chainA) {
@@ -375,12 +396,16 @@ func TestRefusedPush(t *testing.T) {
 
 func TestWithoutAddress(t *testing.T) {
 	folder := newRepo(t)
+	if got := withoutAddress(context.Background(), folder, "open "+folder+"/.git/worktrees/x: denied"); got != "open <project>/.git/worktrees/x: denied" {
+		t.Error(got)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for url, said := range map[string]string{
 		"https://me:key@git.acme.test/acme/secret.git": "fatal: unable to access 'https://git.acme.test/acme/secret.git/': Could not resolve host: git.acme.test",
+		"git@git.acme.test:acme/secret":                "ERROR: Permission to acme/secret.git denied to bob.\nTo git.acme.test:acme/secret.git",
 		"git@git.acme.test:acme/secret.git":            "ssh: Could not resolve hostname git.acme.test: no\ngit@git.acme.test: Permission denied",
 		home + "/acme/secret.git":                      "fatal: '" + home + "/acme/secret.git' does not appear to be a git repository in " + home + "/x",
 	} {

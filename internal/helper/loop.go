@@ -349,7 +349,7 @@ func (h *Helper) forget(ctx context.Context, run string) {
 	} else if gone, err := RemoveCopy(ctx, s.Copy, handed); err != nil {
 		return // the run is still known here, so the next look tries again
 	} else if !gone {
-		h.Log.Info("a finished task left changes that are not committed; its copy stays", "task", s.Key, "folder", s.Copy.Root)
+		h.Log.Info("a finished task left changes that are not committed, or a Git repository inside its copy; the copy stays", "task", s.Key, "folder", s.Copy.Root)
 	}
 	if handed != "" && !h.Home.sharesCopy(s) {
 		go forgetCode(context.WithoutCancel(ctx), s.Copy.Folder, s.Chain)
@@ -524,7 +524,7 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 	if c.Chain != nil && c.Chain.Carry && s.Turn == c.Turn && o.Status != proto.Later && ctx.Err() == nil {
 		if o.Code, err = place.HandOver(ctx, c.Chain.ID); err != nil {
 			h.Log.Warn("the code was not handed over", "task", c.Task.Key, "error", err)
-			o.Code, o.CodeFailure = "", cut(err.Error(), proto.MaxFailure)
+			o.Code, o.CodeFailure = "", cut(withoutAddress(ctx, place.Folder, err.Error()), proto.MaxFailure)
 		}
 	}
 	return o

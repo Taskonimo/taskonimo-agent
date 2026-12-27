@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -137,24 +138,32 @@ func (c Copy) arrives(ctx context.Context, remote, snapshot string) error {
 		return err
 	}
 	for _, path := range paths {
-		if _, err := git(ctx, c.Root, "config", "--blob", snapshot+":.gitmodules", "--fixed-value", "--get-regexp", `^submodule\..*\.path$`, path); err != nil {
-			return errors.New(path + " is a Git repository of its own, which the next computer would not get; make it a submodule, remove it or let Git ignore it")
-		}
-		at := filepath.Join(c.Root, path)
-		if dirty, err := git(ctx, at, "status", "--porcelain"); err != nil || dirty != "" {
-			return errors.New("the submodule " + path + " has changes that are not committed")
-		}
-		commit, err := git(ctx, at, "rev-parse", "HEAD")
-		if err != nil {
+		if err := c.published(ctx, remote, snapshot, path); err != nil {
 			return err
 		}
-		if on, err := git(ctx, at, "for-each-ref", "--contains", commit, "refs/remotes", "refs/tags"); err == nil && on != "" {
-			continue
-		}
-		// A shallow submodule may know no branch that has it; then the published project names it.
-		if in, err := git(ctx, c.Root, "log", "-1", "--format=%H", "--find-object="+commit, "--remotes="+remote); err != nil || in == "" {
-			return errors.New("the submodule " + path + " has commits that are not pushed")
-		}
+	}
+	return nil
+}
+
+// published checks that a repository inside the copy is a submodule that holds nothing its own remote does not have.
+func (c Copy) published(ctx context.Context, remote, snapshot, path string) error {
+	if _, err := git(ctx, c.Root, "config", "--blob", snapshot+":.gitmodules", "--fixed-value", "--get-regexp", `^submodule\..*\.path$`, path); err != nil {
+		return errors.New(path + " is a Git repository of its own, which the next computer would not get; make it a submodule, remove it or let Git ignore it")
+	}
+	at := filepath.Join(c.Root, path)
+	if dirty, err := git(ctx, at, "status", "--porcelain"); err != nil || dirty != "" {
+		return errors.New("the submodule " + path + " has changes that are not committed")
+	}
+	commit, err := git(ctx, at, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	if on, err := git(ctx, at, "for-each-ref", "--contains", commit, "refs/remotes", "refs/tags"); err == nil && on != "" {
+		return nil
+	}
+	// A shallow submodule may know no branch that has it; then the published project names it.
+	if in, err := git(ctx, c.Root, "log", "-1", "--format=%H", "--find-object="+commit, "--remotes="+remote); err != nil || in == "" {
+		return errors.New("the submodule " + path + " has commits that are not pushed")
 	}
 	return nil
 }
@@ -181,7 +190,7 @@ func (c Copy) HandOver(ctx context.Context, chain string) (string, error) {
 		_, err := git(ctx, c.Root, "push", "--quiet", "--force", "--no-verify", "--recurse-submodules=no", remote, commit+":"+handedRef(chain))
 		return err
 	}); err != nil {
-		return "", errors.New(withoutAddress(ctx, c.Folder, err.Error()))
+		return "", err
 	}
 	_, err = git(ctx, c.Root, "update-ref", handedRef(chain), commit)
 	return commit, err
@@ -189,8 +198,8 @@ func (c Copy) HandOver(ctx context.Context, chain string) (string, error) {
 
 var address = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"]+|[^\s'"@/]+@[^\s'":]+(:[^\s'"]+)?`)
 
-// withoutAddress leaves the addresses of the project's remotes and the home folder out of what Git said: it goes to
-// Taskonimo, which has no need of them.
+// withoutAddress leaves the addresses of the project's remotes, the folder of the project and the home folder out of
+// what Git said: it goes to Taskonimo, which has no need of them.
 func withoutAddress(ctx context.Context, folder, said string) string {
 	names, _ := git(ctx, folder, "remote")
 	for _, name := range strings.Fields(names) {
@@ -200,21 +209,27 @@ func withoutAddress(ctx context.Context, folder, said string) string {
 				continue
 			}
 			said = strings.ReplaceAll(said, url, "<remote>")
-			host := url
-			if _, rest, ok := strings.Cut(host, "://"); ok {
-				host = rest
-			} else if !strings.Contains(host, ":") {
+			// Git and the host name them also apart: https://user@host:port/path, user@host:path.
+			var host, path string
+			if _, rest, ok := strings.Cut(url, "://"); ok {
+				host, path, _ = strings.Cut(rest, "/")
+			} else if host, path, ok = strings.Cut(url, ":"); !ok {
 				continue // a folder
 			}
-			host, _, _ = strings.Cut(host, "/")
 			host = host[strings.LastIndex(host, "@")+1:]
 			host, _, _ = strings.Cut(host, ":")
-			if len(host) > 2 {
-				said = strings.ReplaceAll(said, host, "<remote>")
+			path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
+			for _, part := range []string{path + ".git", path, host} {
+				if len(strings.TrimSuffix(part, ".git")) > 2 {
+					said = strings.ReplaceAll(said, part, "<remote>")
+				}
 			}
 		}
 	}
 	said = address.ReplaceAllString(said, "<remote>")
+	if top, err := git(ctx, folder, "rev-parse", "--show-toplevel"); err == nil && len(top) > 1 {
+		said = strings.ReplaceAll(said, top, "<project>")
+	}
 	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
 		said = strings.ReplaceAll(said, home, "~")
 	}
@@ -298,6 +313,14 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 		if err := c.stage(ctx, nil); err != nil {
 			return failed(err)
 		}
+		before, err := git(ctx, c.Root, "write-tree")
+		if err != nil {
+			return failed(err)
+		}
+		had, err := c.inner(ctx, before)
+		if err != nil {
+			return failed(err)
+		}
 		if _, err := git(ctx, c.Root, "read-tree", "--reset", "-u", from.Commit); err != nil {
 			return failed(err)
 		}
@@ -306,8 +329,18 @@ func (h Home) takeCode(ctx context.Context, old Copy, folder, projectKey, taskKe
 		if err != nil {
 			return failed(err)
 		}
+		// Git leaves the folder of a submodule that is no more, as a repository nobody knows.
+		for _, path := range had {
+			if !slices.Contains(inner, path) && c.published(ctx, remote, before, path) == nil {
+				if err := os.RemoveAll(filepath.Join(c.Root, path)); err != nil {
+					return failed(err)
+				}
+			}
+		}
 		if len(inner) > 0 {
-			if _, err := git(ctx, c.Root, append([]string{"submodule", "--quiet", "update", "--"}, inner...)...); err != nil {
+			one, cancel := context.WithTimeout(ctx, attemptTime)
+			defer cancel()
+			if _, err := git(one, c.Root, append([]string{"submodule", "--quiet", "update", "--"}, inner...)...); err != nil {
 				return old, kept, &failure{"code_not_received", withoutAddress(ctx, folder, err.Error())}
 			}
 		}
