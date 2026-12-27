@@ -139,7 +139,7 @@ for a in "$@"; do printf '[%s]' "$a" >> args; done; cat > prompt; echo "$TASKONI
 		t.Errorf("going on: %q, %v", args, err)
 	}
 	var schema any
-	if json.Unmarshal([]byte(codexSchema), &schema) != nil {
+	if json.Unmarshal([]byte(codexSchema(answers{proto.Later})), &schema) != nil {
 		t.Error("the schema is no JSON")
 	}
 
@@ -221,7 +221,7 @@ func TestLastAnswer(t *testing.T) {
 		"{\"status\":\"done\",\"message\":\"say \\\"a\\\", \"b\"\nand C:\\\\\"}":                                 "say \"a\", \"b\"\nand C:\\",
 		`{"message": "the "last" one" , "status": "done"}`:                                                       `the "last" one`,
 	} {
-		o, _ := readAnswer(lastAnswer([]string{text, "and some words"}))
+		o, _ := readAnswer(lastAnswer([]string{text, "and some words"}), nil)
 		if o.Message != want {
 			t.Errorf("%s: %q, want %q", text, o.Message, want)
 		}

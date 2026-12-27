@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,21 +22,60 @@ import (
 	"github.com/Taskonimo/taskonimo-agent/internal/proto"
 )
 
-// answerSchema is how every turn ends.
-const answerSchema = `{"type":"object","properties":{` +
-	`"status":{"type":"string","enum":["needs_input","done","failed"]},` +
-	`"message":{"type":"string"},` +
-	`"options":{"type":"array","maxItems":4,"items":{"type":"string"}},` +
-	`"pull_request_url":{"type":"string"}},"required":["status","message"]}`
+// answers are the ends a turn may have besides a question, a result and a failure, as the server names
+// them: proto.Later and proto.Back.
+type answers []string
 
-// answerRules ask for the same of an agent that cannot be held to a schema.
+func (a answers) has(status string) bool { return slices.Contains(a, status) }
+
+// statuses are the words of the agent for the ends of its turn.
+func (a answers) statuses() []string {
+	s := []string{"needs_input", "done", "failed"}
+	if a.has(proto.Back) {
+		s = append(s, "send_back")
+	}
+	if a.has(proto.Later) {
+		s = append(s, "later")
+	}
+	return s
+}
+
+func (a answers) enum() string { return `"` + strings.Join(a.statuses(), `","`) + `"` }
+
+// schema is how every turn ends.
+func (a answers) schema() string {
+	wake := ""
+	if a.has(proto.Later) {
+		wake = `"wake_in_minutes":{"type":"integer","minimum":1,"maximum":1440},`
+	}
+	return `{"type":"object","properties":{` +
+		`"status":{"type":"string","enum":[` + a.enum() + `]},` + wake +
+		`"message":{"type":"string"},` +
+		`"options":{"type":"array","maxItems":4,"items":{"type":"string"}},` +
+		`"pull_request_url":{"type":"string"}},"required":["status","message"]}`
+}
+
+// rules ask for the same of an agent that cannot be held to a schema.
+func (a answers) rules() string {
+	more, wake, field := "", "", ""
+	if a.has(proto.Back) {
+		more += `; "send_back" when an earlier stage has to change its work first`
+	}
+	if a.has(proto.Later) {
+		more += `; "later" when you have to wait for something outside`
+		wake = "\n" + `- "wake_in_minutes": only with "later", when to look again, 1 to 1440.`
+		field = `, "wake_in_minutes": number`
+	}
+	return strings.NewReplacer("{STATUS}", `"`+strings.Join(a.statuses(), `" | "`)+`"`, "{MORE}", more, "{WAKE}", wake, "{FIELD}", field).Replace(answerRules)
+}
+
 const answerRules = `# How to end your turn
 
 This is the "final structured answer" the rules above speak of. The last message of your turn must be one JSON object and nothing else, without a code fence and without words before or after it. It must be valid JSON: write a quotation mark inside a text as \", a new line as \n.
 
-{"status": "needs_input" | "done" | "failed", "message": string, "options": [string], "pull_request_url": string}
+{"status": {STATUS}, "message": string, "options": [string], "pull_request_url": string{FIELD}}
 
-- "status": "needs_input" whenever "message" asks the person something or you need them to go on; "done" only when the work is finished and you ask nothing; "failed" when you cannot do the task.
+- "status": "needs_input" whenever "message" asks the person something or you need them to go on; "done" only when the work is finished and you ask nothing; "failed" when you cannot do the task{MORE}.{WAKE}
 - "message": everything the person has to read. They do not see your other messages.
 - "options": two to four short ready answers to your question, or leave it out.
 - "pull_request_url": the address of the pull request you opened, or leave it out.`
@@ -55,6 +95,7 @@ type Turn struct {
 	Model        string // what the role names; empty: what the config or the agent itself says
 	Effort       string // its reasoning level
 	Place        int    // see placeMark
+	Answers      answers
 
 	Silence time.Duration // without output for so long the agent is given up
 	Grace   time.Duration // between asking it to end and ending it
@@ -75,6 +116,7 @@ type MCP struct {
 type Outcome struct {
 	Status, Message, PullRequest string
 	Options                      []string
+	WakeIn                       int // minutes, with proto.Later
 	Failure, Detail              string
 	NoConversation               bool   // the conversation to go on with is not on this computer
 	Exists                       bool   // the conversation to start is there already
@@ -155,7 +197,7 @@ func (t Turn) lacking(said string) (code, value string) {
 
 // whole is the prompt of an agent that has no separate place for the rules.
 func (t Turn) whole() string {
-	return t.Instructions + ourServerRule + "\n\n" + answerRules + "\n\n# This turn\n\n" + t.Prompt
+	return t.Instructions + ourServerRule + "\n\n" + t.Answers.rules() + "\n\n# This turn\n\n" + t.Prompt
 }
 
 func (t Turn) opened(conversation string) {
@@ -267,7 +309,7 @@ wait:
 	if log := stderr.String(); !s.opened && !s.ended && s.said == "" && (signIn.MatchString(log) || limit.MatchString(log)) {
 		s.failed, s.said = true, log // it did not even begin, and said why
 	}
-	o := s.outcome(t.Agent, err, silent, t.Silence)
+	o := s.outcome(t.Agent, t.Answers, err, silent, t.Silence)
 	o.Log = strings.TrimSpace(stderr.String() + "\n" + s.why)
 	if o.Failure == "agent_error" {
 		if code, value := t.lacking(s.said); code != "" {
@@ -367,7 +409,7 @@ var (
 )
 
 // outcome turns what the agent said, or did not say, into the end of the turn.
-func (s stream) outcome(a Agent, exit error, silent bool, limitOf time.Duration) Outcome {
+func (s stream) outcome(a Agent, may answers, exit error, silent bool, limitOf time.Duration) Outcome {
 	fail := func(code, detail string) Outcome {
 		return Outcome{Status: proto.Failed, Failure: code, Detail: cut(strings.TrimSpace(detail), proto.MaxFailure)}
 	}
@@ -382,7 +424,7 @@ func (s stream) outcome(a Agent, exit error, silent bool, limitOf time.Duration)
 	case silent:
 		return fail("agent_silent", fmt.Sprintf("The agent said nothing for %d minutes.", int(limitOf.Minutes())))
 	case s.ended && !s.failed && len(s.answer) > 0:
-		if o, ok := readAnswer(s.answer); ok {
+		if o, ok := readAnswer(s.answer, may); ok {
 			return o
 		}
 		return fail("no_answer", nothing)
@@ -414,6 +456,8 @@ type finalAnswer struct {
 	Message string   `json:"message"`
 	Options []string `json:"options"`
 	URL     string   `json:"pull_request_url"`
+
+	Wake json.RawMessage `json:"wake_in_minutes"` // some models write a number as a text
 }
 
 // lastAnswer finds the last JSON object that is an answer; some agents say more around it.
@@ -448,7 +492,7 @@ func answerIn(text string) (found json.RawMessage) {
 }
 
 // messageText is the text of "message" up to what can follow it in an answer.
-var messageText = regexp.MustCompile(`(?s)("message"\s*:\s*")(.*?)("\s*(?:,\s*"(?:status|options|pull_request_url)"\s*:|\}))`)
+var messageText = regexp.MustCompile(`(?s)("message"\s*:\s*")(.*?)("\s*(?:,\s*"(?:status|options|pull_request_url|wake_in_minutes)"\s*:|\}))`)
 
 // escaped mends the message of an answer in which a model forgot to escape quotation marks and new lines.
 func escaped(text string) string {
@@ -474,7 +518,7 @@ func escaped(text string) string {
 	})
 }
 
-func readAnswer(raw json.RawMessage) (o Outcome, ok bool) {
+func readAnswer(raw json.RawMessage, may answers) (o Outcome, ok bool) {
 	var a finalAnswer
 	if json.Unmarshal(raw, &a) != nil || strings.TrimSpace(a.Message) == "" {
 		return o, false
@@ -483,8 +527,20 @@ func readAnswer(raw json.RawMessage) (o Outcome, ok bool) {
 	if strings.HasPrefix(a.URL, "https://") && len(a.URL) <= 500 && !strings.ContainsAny(a.URL, " \n\t") {
 		o.PullRequest = a.URL
 	}
+	switch {
+	case a.Status == "later" && may.has(proto.Later):
+		n, err := strconv.ParseFloat(strings.Trim(string(a.Wake), `" `), 64)
+		if err != nil || !(n >= 1) {
+			n = 10 // it did not say when
+		}
+		o.Status, o.WakeIn = proto.Later, int(min(n, 24*60))
+		return o, true
+	case a.Status == "send_back" && may.has(proto.Back):
+		o.Status = proto.Back
+		return o, true
+	}
 	switch a.Status {
-	case "needs_input":
+	case "needs_input", "later", "send_back": // the last two where nobody offered them: the person decides
 		o.Status = proto.Waiting
 		for _, opt := range a.Options {
 			if opt = short(opt); opt != "" && len(o.Options) < 4 {

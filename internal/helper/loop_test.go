@@ -37,7 +37,9 @@ type fakeServer struct {
 	askedAtClaim int      // how many of them came before the first claim
 	claims       []string // the runs a claim said it has, joined
 	reports      int
-	role         map[string][2]string // model and level a claim names, by run
+	role         map[string][2]string                     // model and level a claim names, by run
+	more         func(run string, out *proto.ClaimAnswer) // what a claim says besides
+	lookIn       int
 	streams      map[chan struct{}]bool
 	syncs        int
 	revoked      bool
@@ -189,7 +191,7 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(body, &in)
 		s.agents = in.Agents
 		s.asked = append(s.asked, in)
-		out := proto.SyncAnswer{Links: s.links, Claimable: (s.old || len(s.working) < max(s.places, 1)) && len(s.queue) > 0, Ended: []string{}}
+		out := proto.SyncAnswer{Links: s.links, Claimable: (s.old || len(s.working) < max(s.places, 1)) && len(s.queue) > 0, Ended: []string{}, LookIn: s.lookIn}
 		if len(s.working) > 0 {
 			out.Working = &s.working[0]
 		}
@@ -230,6 +232,9 @@ func (s *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		out.Agent, out.Place = s.agent, again+1
 		out.Model, out.Effort = s.role[run.id][0], s.role[run.id][1]
 		out.Task.Key, out.Link.Folder, out.MCP.URL, out.MCP.Token = run.key, s.folder, s.URL+"/mcp", "run-token"
+		if s.more != nil {
+			s.more(run.id, &out)
+		}
 		answer("claim", out)
 	case "runs":
 		run := s.runs[part[1]]

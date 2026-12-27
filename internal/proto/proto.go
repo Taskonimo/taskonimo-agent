@@ -46,6 +46,7 @@ type SyncRequest struct {
 	Known         []string `json:"known"`
 	Agents        []string `json:"agents"`   // codes of the agents that can work here; never null: that means Claude Code
 	Parallel      bool     `json:"parallel"` // this helper works on several runs and passes on model and effort
+	Chains        bool     `json:"chains"`   // this helper keeps one copy for a chain and knows Later and Back
 	// LinkAgents are the agents allowed for a project, by link, where they are not all of Agents. Absent:
 	// nothing changed; empty: there is no such project.
 	LinkAgents map[string][]string `json:"linkAgents,omitzero"`
@@ -68,6 +69,7 @@ type SyncAnswer struct {
 	Runs      []string `json:"runs"` // all runs at work here; null from a server that knows only one
 	Ended     []string `json:"ended"`
 	Claimable bool     `json:"claimable"`
+	LookIn    int      `json:"lookIn,omitempty"` // seconds until a run that waits for its time can be taken
 }
 
 // AtWork are the runs this computer should be working on.
@@ -111,10 +113,19 @@ type ClaimAnswer struct {
 	Instructions string   `json:"instructions"`
 	Model        string   `json:"model,omitempty"` // what the role of the run names
 	Effort       string   `json:"effort,omitempty"`
+	Chain        *Chain   `json:"chain,omitempty"`    // the run is a stage of one
+	Handover     string   `json:"handover,omitempty"` // what other stages of the chain say; not words of the person
+	Answers      []string `json:"answers,omitempty"`  // the ends this turn may have besides Waiting, Ready and Failed
 	MCP          struct {
 		URL   string `json:"url"`
 		Token string `json:"token"`
 	} `json:"mcp"`
+}
+
+// Chain is a list of stages a task goes through. All its runs work in one copy of the project.
+type Chain struct {
+	ID    string `json:"id"`
+	First bool   `json:"first"` // there is no copy yet
 }
 
 type Step struct {
@@ -140,12 +151,15 @@ const (
 	Waiting = "waiting"
 	Ready   = "ready"
 	Failed  = "failed"
+	Later   = "later" // go on after WakeIn minutes
+	Back    = "back"  // an earlier stage of the chain has to change its work first
 )
 
 type FinishRequest struct {
 	Turn           int      `json:"turn"`
 	ClientID       string   `json:"clientId"`
 	Status         string   `json:"status"`
+	WakeIn         int      `json:"wakeIn,omitempty"`
 	Message        string   `json:"message"`
 	Options        []string `json:"options"`
 	PullRequestURL string   `json:"pullRequestUrl"`

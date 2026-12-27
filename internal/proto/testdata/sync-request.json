@@ -9,6 +9,7 @@
     "codex"
   ],
   "parallel": true,
+  "chains": true,
   "linkAgents": {
     "9d1f7c40-1c1d-4c67-9d0b-6d7f0c3b2a11": [
       "codex"

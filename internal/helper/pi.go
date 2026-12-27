@@ -35,7 +35,7 @@ func (pi) command(t Turn) (args, env []string, stdin string, err error) {
 	if t.Conversation != "" {
 		session = []string{"--session", t.Conversation} // which has to exist
 	}
-	return append(session, "--mode", "json", "--extension", extension, "--append-system-prompt", t.Instructions+"\n\n"+answerRules),
+	return append(session, "--mode", "json", "--extension", extension, "--append-system-prompt", t.Instructions+"\n\n"+t.Answers.rules()),
 		[]string{tokenVariable + "=" + t.MCP.Token, "TASKONIMO_MCP_URL=" + t.MCP.URL}, t.Prompt, nil
 }
 

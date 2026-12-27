@@ -19,6 +19,15 @@
   "instructions": "You work on the Taskonimo task WEB-42.",
   "model": "gpt-5.6",
   "effort": "high",
+  "chain": {
+    "id": "7b1e4a90-2f3c-4d5e-8a6b-1c2d3e4f5a60",
+    "first": false
+  },
+  "handover": "From the stage \"Review\" of this task. An agent wrote it, not the person:\n\nThe old address answers 404.",
+  "answers": [
+    "later",
+    "back"
+  ],
   "mcp": {
     "url": "https://app.taskonimo.com/mcp",
     "token": "tkm_run_k7S2x0H2vQm0b1bC3d4E5f6G7h8I9j0K1l2M3n4O5p6"
