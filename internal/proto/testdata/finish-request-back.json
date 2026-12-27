@@ -1,0 +1,11 @@
+{
+  "turn": 2,
+  "clientId": "a1a1a1a1-0000-4000-8000-000000000007",
+  "status": "back",
+  "message": "The old address answers 404.",
+  "options": [],
+  "pullRequestUrl": "",
+  "branch": "taskonimo/web-42",
+  "failure": "",
+  "failureDetail": ""
+}

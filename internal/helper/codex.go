@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/Taskonimo/taskonimo-agent/internal/proto"
 )
 
 // codex runs Codex with `codex exec --json`: one process for a turn, the prompt on stdin, one JSON
@@ -21,7 +23,7 @@ const tokenVariable = "TASKONIMO_MCP_TOKEN" // Codex keeps variables with TOKEN 
 
 func (codex) command(t Turn) (args, env []string, stdin string, err error) {
 	schema := filepath.Join(t.MCP.Dir, "answer.json")
-	if err := os.WriteFile(schema, []byte(codexSchema), 0o600); err != nil {
+	if err := os.WriteFile(schema, []byte(codexSchema(t.Answers)), 0o600); err != nil {
 		return nil, nil, "", err
 	}
 	set := func(key string, value any) {
@@ -57,11 +59,17 @@ func (codex) command(t Turn) (args, env []string, stdin string, err error) {
 
 // codexSchema is the answer in the strict form the service behind Codex takes: every field is
 // required, and one that is not needed is null.
-const codexSchema = `{"type":"object","additionalProperties":false,"properties":{` +
-	`"status":{"type":"string","enum":["needs_input","done","failed"]},` +
-	`"message":{"type":"string"},` +
-	`"options":{"type":["array","null"],"items":{"type":"string"}},` +
-	`"pull_request_url":{"type":["string","null"]}},"required":["status","message","options","pull_request_url"]}`
+func codexSchema(a answers) string {
+	field, name := "", ""
+	if a.has(proto.Later) {
+		field, name = `"wake_in_minutes":{"type":["integer","null"]},`, `"wake_in_minutes",`
+	}
+	return `{"type":"object","additionalProperties":false,"properties":{` +
+		`"status":{"type":"string","enum":[` + a.enum() + `]},` + field +
+		`"message":{"type":"string"},` +
+		`"options":{"type":["array","null"],"items":{"type":"string"}},` +
+		`"pull_request_url":{"type":["string","null"]}},"required":["status",` + name + `"message","options","pull_request_url"]}`
+}
 
 // codexServers are the MCP servers the person set up in Codex. Without the full list the agent does
 // not start: it would have servers it must not have.

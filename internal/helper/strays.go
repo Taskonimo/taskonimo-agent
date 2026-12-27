@@ -25,13 +25,13 @@ type process struct {
 	pid, parent, group int
 	leader             bool // of a session: detached with setsid, as daemons are and commands behind nohup are not
 	terminal           bool // it has one
-	marked             bool // its environment names the run
+	marked             bool // its environment names one of the runs
 	command            string
 }
 
 // processes lists what runs on this computer. On macOS the system hides the environment of its own
-// programs (/bin/sleep), so there a mark can be missing.
-func processes(run string) (map[int]process, error) {
+// programs (/bin/sleep), so there a mark can be missing. runs are those of one copy: the stages of a chain.
+func processes(runs []string) (map[int]process, error) {
 	args := []string{"-axww", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "tty=", "-o", "command="}
 	if runtime.GOOS == "darwin" {
 		args = append([]string{"-E"}, args...) // with the environment, after the command
@@ -40,7 +40,9 @@ func processes(run string) (map[int]process, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing the processes: %w", err)
 	}
-	mark := runMark + "=" + run
+	marked := func(env []string) bool {
+		return slices.ContainsFunc(runs, func(run string) bool { return slices.Contains(env, runMark+"="+run) })
+	}
 	all := map[int]process{}
 	for line := range strings.Lines(out) {
 		f := strings.Fields(line)
@@ -58,9 +60,9 @@ func processes(run string) (map[int]process, error) {
 		p.terminal = !strings.HasPrefix(f[4], "?") && f[4] != "-"
 		p.command = strings.Join(f[5:], " ")
 		if runtime.GOOS == "darwin" {
-			p.marked = slices.Contains(f[6:], mark)
+			p.marked = marked(f[6:])
 		} else if env, err := os.ReadFile(filepath.Join("/proc", f[0], "environ")); err == nil {
-			p.marked = slices.Contains(strings.Split(string(env), "\x00"), mark)
+			p.marked = marked(strings.Split(string(env), "\x00"))
 		}
 		all[p.pid] = p
 	}
@@ -207,12 +209,12 @@ func strays(all map[int]process, agent int, known map[int]int, root string) map[
 	return found
 }
 
-// endStrays asks the strays of a run to end, and ends them when they do not. known are those found
+// endStrays asks the strays of the runs of a copy to end, and ends them when they do not. known are those found
 // while the agent was alive.
-func endStrays(run, root string, known map[int]int, grace time.Duration) error {
+func endStrays(runs []string, root string, known map[int]int, grace time.Duration) error {
 	asked := map[int]int{}
 	for began := time.Now(); ; time.Sleep(100 * time.Millisecond) {
-		all, err := processes(run)
+		all, err := processes(runs)
 		if err != nil {
 			return err
 		}

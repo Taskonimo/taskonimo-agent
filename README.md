@@ -101,6 +101,19 @@ PORT=$((8080 + ${TASKONIMO_PLACE:-0}))
 createdb "test_${TASKONIMO_PLACE:-0}"
 ```
 
+## Chains
+
+A chain in Taskonimo takes a task through several stages, for example develop, review and pull request. All stages of a
+task work one after the other in the same copy of the project and on the same branch, so a reviewer sees also what is not
+committed. The copy goes when the whole chain is done. When it is gone earlier, for example because you deleted it, the next
+stage fails instead of starting without the work so far.
+
+An agent that waits for something, such as the checks of a pull request, can end its turn and name a time. Its place is
+free until then, and the program starts it again in the same conversation. How it looks at the checks is up to the agent
+and the tools of this computer: the program knows no Git host.
+
+In a stage where you allowed it, the agent is told that it may merge. What this computer does not allow stays refused.
+
 ## Model and reasoning level
 
 A role in Taskonimo can name them. The agent gets exactly these, and a turn ends with an error that names the value when

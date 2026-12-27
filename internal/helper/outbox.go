@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -197,6 +198,8 @@ type runState struct {
 	Talk   string `json:"conversation,omitempty"` // its id, where the agent chose it
 	Turn   int    `json:"turn"`                   // the last turn whose prompt the agent received
 	PID    int    `json:"pid"`                    // the working agent, 0 when there is none
+	Chain  string `json:"chain,omitempty"`        // the runs of a chain share their copy
+	Waits  bool   `json:"waits,omitempty"`        // its last turn ended with "later"
 }
 
 func (h Home) runFile(run string) string { return h.path("runs", run+".json") }
@@ -206,6 +209,26 @@ func (h Home) loadRun(run string) (s runState) {
 		return runState{Run: run}
 	}
 	return s
+}
+
+// copyInChain is the copy other runs of a chain work in.
+func (h Home) copyInChain(chain string) (Copy, bool) {
+	for _, run := range h.knownRuns() {
+		if s := h.loadRun(run); s.Chain == chain && s.Copy.Root != "" {
+			return s.Copy, true
+		}
+	}
+	return Copy{}, false
+}
+
+// runsIn are the runs here that work or worked in a copy.
+func (h Home) runsIn(c Copy) []string {
+	return slices.DeleteFunc(h.knownRuns(), func(run string) bool { return c.Root == "" || h.loadRun(run).Copy.Root != c.Root })
+}
+
+// sharesCopy tells whether another run here works in the copy of a run.
+func (h Home) sharesCopy(s runState) bool {
+	return slices.ContainsFunc(h.runsIn(s.Copy), func(run string) bool { return run != s.Run })
 }
 
 func (h Home) saveRun(s runState) error { return writeJSON(h.runFile(s.Run), s) }

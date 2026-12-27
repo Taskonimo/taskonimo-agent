@@ -1,0 +1,12 @@
+{
+  "turn": 2,
+  "clientId": "a1a1a1a1-0000-4000-8000-000000000006",
+  "status": "later",
+  "wakeIn": 10,
+  "message": "The checks of the pull request are still running.",
+  "options": [],
+  "pullRequestUrl": "",
+  "branch": "taskonimo/web-42",
+  "failure": "",
+  "failureDetail": ""
+}

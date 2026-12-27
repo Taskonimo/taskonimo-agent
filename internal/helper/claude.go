@@ -17,7 +17,7 @@ import (
 type claude struct{}
 
 func (claude) command(t Turn) (args, env []string, stdin string, err error) {
-	args = []string{"-p", "--output-format", "stream-json", "--verbose", "--json-schema", answerSchema,
+	args = []string{"-p", "--output-format", "stream-json", "--verbose", "--json-schema", t.Answers.schema(),
 		"--permission-mode", t.Config.PermissionMode, "--permission-prompts", "none",
 		"--mcp-config", t.MCP.File, "--append-system-prompt", t.Instructions}
 	if !t.Config.OwnMCPServers {
