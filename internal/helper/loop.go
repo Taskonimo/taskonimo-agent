@@ -100,7 +100,7 @@ func (h *Helper) Run(ctx context.Context) error {
 	h.jobs, h.offers = map[string]*job{}, map[string]offer{}
 	for _, run := range h.Home.knownRuns() {
 		if s := h.Home.loadRun(run); s.PID != 0 {
-			if err := EndLeftover(s.PID, run, s.Copy.Root, h.Grace); err != nil {
+			if err := EndLeftover(s.PID, run, s.Copy.Root, h.Grace, h.Home.runsIn(s.Copy)...); err != nil {
 				h.Log.Warn("what an earlier agent left running", "error", err)
 			}
 			s.PID = 0
@@ -245,7 +245,7 @@ func (h *Helper) step(ctx context.Context) error {
 		h.alarm.Stop()
 	}
 	if s.LookIn > 0 {
-		h.alarm = time.AfterFunc(time.Duration(s.LookIn)*time.Second, h.look)
+		h.alarm = time.AfterFunc(time.Duration(min(s.LookIn, 24*60*60))*time.Second, h.look)
 	}
 	atWork := s.AtWork()
 	var stopped []string
@@ -301,7 +301,7 @@ func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
 		told = settings.linkAgents(h.links, h.agents)
 	}
 	for range 3 {
-		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Models: untold(h.offers), Chains: true}
+		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Models: untold(h.offers)}
 		if s, err = h.Client.Sync(ctx, in); err != nil {
 			return s, err
 		}
@@ -430,6 +430,11 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 			return Outcome{Status: proto.Failed, Failure: "copy_failed", Detail: "The copy of the project the earlier stages worked in is no longer known on this computer."}
 		}
 	}
+	// A single run may get its branch back in a new copy (PrepareCopy). A stage would work without what the
+	// others did not commit, or on a branch they have left, and nobody would notice.
+	if c.Chain != nil && !c.Chain.First && !s.Copy.exists(ctx) {
+		return Outcome{Status: proto.Failed, Failure: "copy_failed", Detail: cut("The copy of the project the earlier stages worked in is gone: "+s.Copy.Root+". What they committed is still in the repository. Start the task again.", proto.MaxFailure)}
+	}
 	place, err := h.Home.PrepareCopy(ctx, s.Copy, c.Link.Folder, project, c.Task.Key, c.Run)
 	if err != nil {
 		var f *failure
@@ -465,14 +470,14 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 			}
 		}
 		o = Turn{
-			Agent: agent.Agent, Program: agent.Program, Path: h.Config.Path, Copy: place, Run: c.Run, Conversation: talk,
+			Agent: agent.Agent, Program: agent.Program, Path: h.Config.Path, Copy: place, Run: c.Run, Others: h.Home.runsIn(place), Conversation: talk,
 			Prompt: prompt(c, s), Instructions: c.Instructions, MCP: access, Config: settings, Model: c.Model, Effort: c.Effort, Place: c.Place, Answers: c.Answers, Silence: h.Silence, Grace: h.Grace,
 			OnStart: func(pid int) { s.PID = pid; save() },
 			OnOpened: func(conversation string) {
 				if conversation == c.Run {
 					conversation = ""
 				}
-				s.Opened, s.Turn, s.Talk = true, c.Turn, conversation
+				s.Opened, s.Turn, s.Talk, s.Waits = true, c.Turn, conversation, false
 				save()
 				// Only now: with a folder Taskonimo offers "Open in terminal", which needs the conversation.
 				if conversation == "" || conversationID.MatchString(conversation) {
@@ -549,7 +554,11 @@ func prompt(c proto.ClaimAnswer, s runState) string {
 	case s.Turn == c.Turn:
 		p := "Your work was interrupted. Look at the state of the files and go on from where you stopped."
 		if messages != "" {
-			p += " The last messages, which you may have read already:\n\n" + messages
+			whose := "The person's last messages"
+			if c.Handover != "" {
+				whose = "The last messages" // each says whose it is
+			}
+			p += " " + whose + ", which you may have read already:\n\n" + messages
 		}
 		return p
 	case messages != "":

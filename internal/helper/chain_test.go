@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -92,6 +93,79 @@ func TestChainWithoutItsCopy(t *testing.T) {
 	}
 }
 
+// TestChainCopyDeleted: neither the next stage nor one that work comes back to begins in a new copy when the
+// person deleted the shared one: what was not committed, or stands on another branch, would be missing.
+func TestChainCopyDeleted(t *testing.T) {
+	folder, h := newRepo(t), newHome(t)
+	s := newFakeServer(t, folder)
+	first := true
+	s.more = func(_ string, out *proto.ClaimAnswer) { out.Chain = &proto.Chain{ID: chainA, First: first} }
+	next(t, h, `echo half > half.txt; git checkout -q -b elsewhere; `+result(answerDone))
+	startHelper(t, h, s)
+	s.give(runA, "WEB-1")
+	until(t, "the first stage", func() bool { return len(s.run(runA).ends) == 1 })
+	root := h.loadRun(runA).Copy.Root
+	if err := os.RemoveAll(root); err != nil || root == "" {
+		t.Fatal(root, err)
+	}
+	s.set(func() { first = false })
+	next(t, h, `touch "$DIR/started"; `+result(answerDone))
+	s.give(runB, "WEB-1")
+	until(t, "the next stage fails", func() bool { return len(s.run(runB).ends) == 1 })
+	s.give(runA, "WEB-1")
+	until(t, "the first stage fails", func() bool { return len(s.run(runA).ends) == 2 })
+	for _, e := range []proto.FinishRequest{s.run(runB).ends[0], s.run(runA).ends[1]} {
+		if e.Failure != "copy_failed" || !strings.Contains(e.FailureDetail, "is gone: "+root) {
+			t.Errorf("the end %+v", e)
+		}
+	}
+	if _, err := os.Stat(root); err == nil || text(h, "started") != "" {
+		t.Error("a stage began in a new copy")
+	}
+}
+
+// TestStopEndsEarlierStages: Stop also ends what an earlier stage left running in the shared copy.
+func TestStopEndsEarlierStages(t *testing.T) {
+	h := newHome(t)
+	turn := turnOf(t, detached(fake(t, "sleep"), "lost", "")+"while [ ! -s lost ]; do sleep 0.05; done\n"+result(answerDone))
+	turn.Run = runA
+	turn.Do(context.Background())
+	lost := pidIn(t, filepath.Join(turn.Copy.Work, "lost"))
+	for _, run := range []string{runA, runB} {
+		if err := h.saveRun(runState{Run: run, Copy: turn.Copy}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := turnOf(t, "touch began; while :; do sleep 1; done")
+	later.Run, later.Copy, later.Others, later.Grace = runB, turn.Copy, h.runsIn(turn.Copy), 500*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Outcome, 1)
+	go func() { done <- later.Do(ctx) }()
+	until(t, "the next stage works", func() bool { _, err := os.Stat(filepath.Join(turn.Copy.Work, "began")); return err == nil })
+	if !alive(lost) {
+		t.Fatal("it went before the stop")
+	}
+	cancel()
+	<-done
+	if alive(lost) {
+		t.Error("what the earlier stage left is still there")
+	}
+}
+
+// TestInterruptedPrompt: whose words come again after an interruption.
+func TestInterruptedPrompt(t *testing.T) {
+	c := proto.ClaimAnswer{Turn: 2, Messages: []string{"Hurry"}}
+	s := runState{Opened: true, Turn: 2}
+	if p := prompt(c, s); !strings.Contains(p, "The person's last messages, which you may have read already:\n\nHurry") {
+		t.Errorf("the prompt %q", p)
+	}
+	c.Handover = "From the stage Review: wrong"
+	if p := prompt(c, s); !strings.Contains(p, "The last messages, which") || !strings.Contains(p, "wrong\n\nThe person adds:\n\nHurry") {
+		t.Errorf("the prompt %q", p)
+	}
+}
+
 // TestLater: the helper passes on when to wake, looks again when the server says so, and tells the agent
 // why it goes on.
 func TestLater(t *testing.T) {
@@ -108,6 +182,9 @@ func TestLater(t *testing.T) {
 	next(t, h, result(answerDone))
 	s.give(runA, "WEB-1")
 	until(t, "it goes on", func() bool { return len(s.run(runA).ends) == 2 })
+	if h.loadRun(runA).Waits {
+		t.Error("it is remembered as waiting after it went on")
+	}
 	if prompts := strings.Split(text(h, "prompts"), "---\n"); !strings.HasPrefix(prompts[1], "You were waiting for something.") {
 		t.Errorf("the prompt %q", prompts[1])
 	}

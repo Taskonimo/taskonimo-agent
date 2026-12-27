@@ -221,9 +221,14 @@ func (h Home) copyInChain(chain string) (Copy, bool) {
 	return Copy{}, false
 }
 
+// runsIn are the runs here that work or worked in a copy.
+func (h Home) runsIn(c Copy) []string {
+	return slices.DeleteFunc(h.knownRuns(), func(run string) bool { return c.Root == "" || h.loadRun(run).Copy.Root != c.Root })
+}
+
 // sharesCopy tells whether another run here works in the copy of a run.
 func (h Home) sharesCopy(s runState) bool {
-	return slices.ContainsFunc(h.knownRuns(), func(run string) bool { return run != s.Run && h.loadRun(run).Copy.Root == s.Copy.Root })
+	return slices.ContainsFunc(h.runsIn(s.Copy), func(run string) bool { return run != s.Run })
 }
 
 func (h Home) saveRun(s runState) error { return writeJSON(h.runFile(s.Run), s) }

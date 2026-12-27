@@ -91,7 +91,7 @@ func (h Home) PrepareCopy(ctx context.Context, old Copy, folder, projectKey, tas
 	}
 	defer leave()
 	if old.Root != "" {
-		if _, err := git(ctx, old.Root, "rev-parse", "--git-dir"); err == nil {
+		if old.exists(ctx) {
 			return old, nil
 		}
 		// The person removed the copy: put the branch back in the same place, where the agent's
@@ -256,6 +256,11 @@ func removeCopy(ctx context.Context, c Copy) bool {
 		}
 	}
 	_, err = git(ctx, c.Folder, "worktree", "remove", c.Root)
+	return err == nil
+}
+
+func (c Copy) exists(ctx context.Context) bool {
+	_, err := git(ctx, c.Root, "rev-parse", "--git-dir")
 	return err == nil
 }
 

@@ -87,7 +87,8 @@ type Turn struct {
 	Path         string
 	Copy         Copy
 	Run          string
-	Conversation string // the agent's own id of the conversation to go on with; empty for a new one
+	Others       []string // the runs that worked in this copy before
+	Conversation string   // the agent's own id of the conversation to go on with; empty for a new one
 	Prompt       string
 	Instructions string
 	MCP          MCP
@@ -279,9 +280,9 @@ wait:
 		}
 	}
 	stopped := silent || !over && ctx.Err() != nil // the agent did not end its turn itself
-	known := map[int]int{}
+	known, runs := map[int]int{}, append([]string{t.Run}, t.Others...)
 	look := func() { // for the commands, before they lose their parent
-		if all, err := processes(t.Run); stopped && err == nil { // else endStrays tells
+		if all, err := processes(runs); stopped && err == nil { // else endStrays tells
 			maps.Copy(known, strays(all, pid, known, t.Copy.Root))
 		}
 	}
@@ -301,7 +302,7 @@ wait:
 	_ = syscall.Kill(-pid, syscall.SIGKILL) // whatever the agent left running
 	var left error
 	if stopped {
-		left = endStrays(t.Run, t.Copy.Root, known, t.Grace)
+		left = endStrays(runs, t.Copy.Root, known, t.Grace)
 	}
 	if !over {
 		s = <-read
@@ -371,12 +372,12 @@ func endGroup(pid int, grace time.Duration, exited <-chan error, look func()) er
 
 // EndLeftover ends an agent that outlived a helper which was killed, and the commands of its run that
 // work in root, the copy of the task. The process is taken for the agent of this run only if its command
-// line or its environment names the run.
-func EndLeftover(pid int, run, root string, grace time.Duration) error {
-	known := map[int]int{}
+// line or its environment names the run. others are the runs that worked in the same copy.
+func EndLeftover(pid int, run, root string, grace time.Duration, others ...string) error {
+	known, runs := map[int]int{}, append([]string{run}, others...)
 	if pid > 1 && names(pid, run) {
 		look := func() {
-			if all, err := processes(run); err == nil {
+			if all, err := processes(runs); err == nil {
 				maps.Copy(known, strays(all, pid, known, root))
 			}
 		}
@@ -388,7 +389,7 @@ func EndLeftover(pid int, run, root string, grace time.Duration) error {
 		look()
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
-	return endStrays(run, root, known, grace)
+	return endStrays(runs, root, known, grace)
 }
 
 func names(pid int, run string) bool {

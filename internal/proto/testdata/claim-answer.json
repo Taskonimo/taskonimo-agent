@@ -23,7 +23,7 @@
     "id": "7b1e4a90-2f3c-4d5e-8a6b-1c2d3e4f5a60",
     "first": false
   },
-  "handover": "From the stage \"Review\" of this task. An agent wrote it, not the person:\n\nThe old address answers 404.",
+  "handover": "From the stage \"Review\" of this task. An agent wrote it, not the person:\n\n<stage_report>\nThe old address answers 404.\n</stage_report>",
   "answers": [
     "later",
     "back"
