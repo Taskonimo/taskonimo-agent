@@ -200,6 +200,7 @@ type runState struct {
 	PID    int    `json:"pid"`                    // the working agent, 0 when there is none
 	Chain  string `json:"chain,omitempty"`        // the runs of a chain share their copy
 	Waits  bool   `json:"waits,omitempty"`        // its last turn ended with "later"
+	Took   string `json:"took,omitempty"`         // the last commit from another computer that is in the copy
 }
 
 func (h Home) runFile(run string) string { return h.path("runs", run+".json") }

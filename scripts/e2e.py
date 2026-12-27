@@ -1,4 +1,4 @@
-"""One person, one computer and one task after another. Run by e2e.sh; the standard library only."""
+"""One person, a computer and one task after another, then a second computer for a chain. Run by e2e.sh; the standard library only."""
 import http.cookiejar, json, os, pathlib, re, signal, subprocess, sys, time, urllib.error, urllib.request
 
 WORK, BASE, EMAIL, PASSWORD = pathlib.Path(sys.argv[1]).resolve(), *sys.argv[2:5]
@@ -28,6 +28,20 @@ def end(**answer): say(type="result", subtype="success", is_error=False, result=
 say(type="system", subtype="init")
 if "--model" in args and value("--model") == "no-such":
     say(type="result", subtype="success", is_error=True, result="There's an issue with the selected model (no-such). It may not exist or you may not have access to it."); sys.exit(1)
+if "TRAVEL" in prompt or "From here." in prompt or "There it is." in prompt or "Back: " in prompt:  # each stage on a computer of its own
+    note, seen = pathlib.Path("note.txt"), pathlib.Path("app.txt").read_text()
+    if "Back: " in prompt:
+        end(status="done", message="Good.")
+    if "There it is." in prompt:
+        end(status="done", message="Back: " + note.read_text() + seen)
+    if "From here." in prompt:
+        got = note.read_text() + seen
+        note.write_text("two\n")
+        end(status="send_back", message="There it is. " + got)
+    pathlib.Path("app.txt").write_text("committed\n")
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qam", "travel"], check=True)
+    note.write_text("one\n")  # never committed
+    end(status="done", message="From here.")
 if "your stage of the Taskonimo task" in prompt or "From the stage" in prompt or "You were waiting" in prompt:
     work = pathlib.Path("stage.txt")  # never committed: only one copy for all stages shows it to the next one
     if "Too short." in prompt:
@@ -156,19 +170,24 @@ me = Person()
 org = me("POST", "/api/organizations", {"name": "Helper e2e"})["id"]
 project = me("POST", f"/api/organizations/{org}/projects", {"name": "Shop", "abbreviation": "SHP"})["id"]
 
-connect = subprocess.Popen([AGENT, "connect", "--server", BASE], cwd=REPO, env=ENV, stdout=subprocess.PIPE, text=True)
-code = ""
-for line in connect.stdout:
-    if found := re.search(r"Code: (\S+)", line):
-        code = found[1]
-        break
-me("POST", f"/api/me/computers/requests/{code}/approve", {"organizationId": org, "projectId": project})
-connect.communicate(timeout=30)
+
+def join(folder, env):
+    connect = subprocess.Popen([AGENT, "connect", "--server", BASE], cwd=folder, env=env, stdout=subprocess.PIPE, text=True)
+    code = ""
+    for line in connect.stdout:
+        if found := re.search(r"Code: (\S+)", line):
+            code = found[1]
+            break
+    me("POST", f"/api/me/computers/requests/{code}/approve", {"organizationId": org, "projectId": project})
+    connect.communicate(timeout=30)
+
+
+join(REPO, ENV)
 check("the config is readable by its owner only", (HOME / "config.json").stat().st_mode & 0o777, 0o600)
 
 
-def start():
-    return subprocess.Popen([AGENT, "run"], env=ENV, start_new_session=True)
+def start(env=ENV):
+    return subprocess.Popen([AGENT, "run"], env=env, start_new_session=True)
 
 
 def give(title, agent="claude", role=None, chain=None):  # said each time: Taskonimo remembers the last one
@@ -195,7 +214,7 @@ def act(run, what, body=None):
     return me("POST", f"/api/organizations/{org}/agent-runs/{run}/{what}", body)
 
 
-helper = start()
+helper, second = start(), None
 try:
     run, now = give("Choose a colour")
     until("the agent asks", lambda: now()["state"], "waiting")
@@ -278,6 +297,42 @@ try:
     act(sleeper, "close")
     until("and goes with the whole chain", lambda: os.path.exists(copy), False)
 
+    # Another computer of the same person, with a clone of the project; the remote is all they share.
+    remote, clone, other = WORK / "remote.git", WORK / "other-shop", {**ENV, "TASKONIMO_HOME": str(WORK / "other-home")}
+    git("init", "-q", "--bare", "-b", "main", str(remote))
+    git("remote", "add", "origin", str(remote))
+    git("push", "-q", "origin", "main")
+    git("clone", "-q", str(remote), str(clone))
+    known = {c["id"] for c in computers()}
+    join(clone, other)
+    second = start(other)
+    their = next(c for c in computers() if c["id"] not in known)
+    helper.terminate()  # it would tell of the new remote within two minutes
+    helper.wait(timeout=15)
+    helper = start()
+    can = lambda: {c["id"]: c["carries"] for c in me("GET", f"/api/organizations/{org}/tasks/{now()['taskId']}/agent")["give"]["computers"]}
+    until("both computers can hand code over", can, {mine["id"]: True, their["id"]: True})
+    there = me("POST", "/api/me/agent-roles", {"name": "Elsewhere", "instructions": "", "agent": "claude", "model": None, "effort": None,
+        "places": [{"linkId": their["links"][0]["id"], "places": 1}]})["id"]
+    trip = me("POST", "/api/me/agent-chains", {"name": "Two computers", "maxReturns": 3, "stages": [stage("Write", coder), stage("Look", there, 1), stage("Merge", None, 1)]})["id"]
+    first, now = give("TRAVEL", chain=trip)
+    until("a chain goes to another computer and back", lambda: (now()["chain"]["position"], now()["chain"]["returns"], now()["state"]) if now()["state"] != "ready" else "ready", "ready", 60)
+    told = {m["text"] for r in runs() for m in messages(r["id"])}
+    check("the other computer got both the commit and what was not committed", "There it is. one\ncommitted" in told or sorted(told))
+    check("and the first one what was changed there", "Back: two\ncommitted" in told or sorted(told))
+    cwds = {t["cwd"] for r in runs() for t in talk(r["id"])}
+    check("each computer has one copy", (len([c for c in cwds if c.startswith(str(HOME))]), len(cwds)), (1, 2))
+    branch, refs = now()["branch"], lambda: git("ls-remote", str(remote)).splitlines()
+    check("the branch is the same in both clones", git("rev-parse", branch), git("rev-parse", branch, at=clone))
+    check("no branch was published", [r.split("\t")[1] for r in refs() if "/heads/" in r], ["refs/heads/main"])
+    check("the code went through a ref of its own", len([r for r in refs() if "refs/taskonimo/chains/" in r]), 1)
+    act(now()["id"], "close")
+    until("both copies go with the chain", lambda: [c for c in cwds if os.path.exists(c)], [])
+    until("and the ref in the remote", lambda: [r for r in refs() if "taskonimo" in r], [])
+    check("the person's files are as they were", (git("status", "--porcelain"), git("rev-parse", "HEAD"), git("branch", "--show-current")), before)
+    me("DELETE", f"/api/me/computers/{their['id']}")
+    check("the second computer is disconnected", second.wait(timeout=15), 0)
+
     for model, effort, why in (("no-such", None, "model_unavailable"), (None, "huge", "effort_unavailable")):
         run, now = give("Impossible", role=new_role(why, "claude", model, effort, 1))
         until(why, lambda: now()["state"], "failed")
@@ -329,7 +384,8 @@ try:
     log = (HOME / "agent.log").read_text()
     check("the log has no conversation", [w for w in ("Which colour", "Blue", "SLOW", "Which size", "secret") if w in log], [])
 finally:
-    if helper.poll() is None:
-        helper.terminate()
-        helper.wait(timeout=15)
+    for one in (helper, second):
+        if one and one.poll() is None:
+            one.terminate()
+            one.wait(timeout=15)
 print("all is well")

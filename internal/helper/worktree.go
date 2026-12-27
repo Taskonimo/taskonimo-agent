@@ -26,9 +26,14 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func gitIn(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
+	return gitWith(ctx, dir, nil, stdin, args...)
+}
+
+func gitWith(ctx context.Context, dir string, env []string, stdin []byte, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir, cmd.Stdin = dir, bytes.NewReader(stdin)
 	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Env = append(cmd.Env, env...)
 	cmd.WaitDelay = 2 * time.Second
 	var out, errs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errs
@@ -136,8 +141,8 @@ func (h Home) PrepareCopy(ctx context.Context, old Copy, folder, projectKey, tas
 	return c, os.MkdirAll(c.Work, 0o755)
 }
 
-// fetch gets the newest state of the project's remote; without a connection the known one is used.
-func (h Home) fetch(ctx context.Context, folder string) (remote string) {
+// remoteOf is the remote of a project the helper uses, "" when it has none.
+func remoteOf(ctx context.Context, folder string) (remote string) {
 	out, _ := git(ctx, folder, "remote")
 	names := strings.Fields(out)
 	if len(names) == 0 {
@@ -148,6 +153,14 @@ func (h Home) fetch(ctx context.Context, folder string) (remote string) {
 		if n == "origin" {
 			remote = n
 		}
+	}
+	return remote
+}
+
+// fetch gets the newest state of the project's remote; without a connection the known one is used.
+func (h Home) fetch(ctx context.Context, folder string) (remote string) {
+	if remote = remoteOf(ctx, folder); remote == "" {
+		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -226,9 +239,10 @@ func copyFile(from, to string) error {
 	return errors.Join(err, out.Close())
 }
 
-// RemoveCopy removes a copy that holds nothing uncommitted; its branch always stays. It says whether
+// RemoveCopy removes a copy that holds nothing uncommitted; its branch always stays. handed names the chain
+// for which this copy was handed over, "" for none: what was handed over is in a commit. It says whether
 // the copy is gone. It does not wait for its turn: errBusy means that it has to be tried later.
-func RemoveCopy(ctx context.Context, c Copy) (gone bool, err error) {
+func RemoveCopy(ctx context.Context, c Copy, handed string) (gone bool, err error) {
 	if turn, err := repository(ctx, c.Folder); err == nil { // else the project is gone, and git says so below
 		select {
 		case turn <- struct{}{}:
@@ -237,13 +251,23 @@ func RemoveCopy(ctx context.Context, c Copy) (gone bool, err error) {
 			return false, errBusy
 		}
 	}
-	return removeCopy(ctx, c), nil
+	return removeCopy(ctx, c, handed), nil
 }
 
-func removeCopy(ctx context.Context, c Copy) bool {
+func removeCopy(ctx context.Context, c Copy, handed string) bool {
 	if _, err := os.Stat(c.Root); errors.Is(err, fs.ErrNotExist) {
 		_, _ = git(ctx, c.Folder, "worktree", "prune")
 		return true
+	}
+	if handed != "" {
+		now, err := c.snapshot(ctx)
+		if err == nil && c.isHanded(ctx, handed, now) {
+			if inner, err := c.inner(ctx, now); err != nil || len(inner) > 0 {
+				return false // a commit does not hold them
+			}
+			_, err = git(ctx, c.Folder, "worktree", "remove", "--force", c.Root)
+			return err == nil
+		}
 	}
 	dirty, err := git(ctx, c.Root, "status", "--porcelain")
 	if err != nil || dirty != "" {

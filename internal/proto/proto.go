@@ -47,6 +47,8 @@ type SyncRequest struct {
 	Agents        []string `json:"agents"`   // codes of the agents that can work here; never null: that means Claude Code
 	Parallel      bool     `json:"parallel"` // this helper works on several runs and passes on model and effort
 	Chains        bool     `json:"chains"`   // this helper keeps one copy for a chain and knows Later and Back
+	// Carries are the links whose folder has a remote, so the code of a chain can go to another computer.
+	Carries []string `json:"carries,omitempty"`
 	// LinkAgents are the agents allowed for a project, by link, where they are not all of Agents. Absent:
 	// nothing changed; empty: there is no such project.
 	LinkAgents map[string][]string `json:"linkAgents,omitzero"`
@@ -122,10 +124,18 @@ type ClaimAnswer struct {
 	} `json:"mcp"`
 }
 
-// Chain is a list of stages a task goes through. All its runs work in one copy of the project.
+// Chain is a list of stages a task goes through. All its runs on a computer work in one copy of the project.
 type Chain struct {
 	ID    string `json:"id"`
-	First bool   `json:"first"` // there is no copy yet
+	First bool   `json:"first"`           // there is no copy yet
+	Carry bool   `json:"carry,omitempty"` // hand the code over when the turn ends
+	From  *From  `json:"from,omitempty"`  // the newest code is on another computer
+}
+
+// From is the commit that holds the newest code of a chain, and the branch it belongs to.
+type From struct {
+	Commit string `json:"commit"`
+	Branch string `json:"branch"`
 }
 
 type Step struct {
@@ -166,6 +176,8 @@ type FinishRequest struct {
 	Branch         string   `json:"branch"`
 	Failure        string   `json:"failure"`
 	FailureDetail  string   `json:"failureDetail"`
+	Code           string   `json:"code,omitempty"`        // the commit that hands over the code of a chain
+	CodeFailure    string   `json:"codeFailure,omitempty"` // why there is none
 }
 
 type FinishAnswer struct {

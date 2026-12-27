@@ -121,6 +121,7 @@ type Outcome struct {
 	Failure, Detail              string
 	NoConversation               bool   // the conversation to go on with is not on this computer
 	Exists                       bool   // the conversation to start is there already
+	Code, CodeFailure            string // of a chain: the commit that was handed over, or why there is none
 	Log                          string // what the agent wrote to stderr; only for the log here
 }
 

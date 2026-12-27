@@ -7,5 +7,6 @@
   "pullRequestUrl": "",
   "branch": "taskonimo/web-42",
   "failure": "",
-  "failureDetail": ""
+  "failureDetail": "",
+  "codeFailure": "remote: Permission to acme/web.git denied."
 }

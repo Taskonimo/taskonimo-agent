@@ -163,7 +163,7 @@ func TestRemoveCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			sh(t, c.Root, tc.do)
-			gone, err := RemoveCopy(ctx, c)
+			gone, err := RemoveCopy(ctx, c, "")
 			if err != nil {
 				t.Error(err)
 			}
@@ -206,7 +206,7 @@ func TestCopiesAtTheSameMoment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gone, err := RemoveCopy(ctx, copies[0]); gone || !errors.Is(err, errBusy) {
+	if gone, err := RemoveCopy(ctx, copies[0], ""); gone || !errors.Is(err, errBusy) {
 		t.Errorf("removed while another copy is made: %v %v", gone, err)
 	}
 	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
@@ -215,7 +215,7 @@ func TestCopiesAtTheSameMoment(t *testing.T) {
 		t.Errorf("waiting goes on after the run was stopped: %v", err)
 	}
 	leave()
-	if gone, err := RemoveCopy(ctx, copies[0]); !gone || err != nil {
+	if gone, err := RemoveCopy(ctx, copies[0], ""); !gone || err != nil {
 		t.Errorf("%v %v", gone, err)
 	}
 }
