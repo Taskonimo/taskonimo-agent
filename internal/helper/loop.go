@@ -297,11 +297,12 @@ func (h *Helper) step(ctx context.Context) error {
 func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
 	settings := h.settings()
 	var told map[string][]string
+	var carry []string
 	if h.links != nil {
-		told = settings.linkAgents(h.links, h.agents)
+		told, carry = settings.linkAgents(h.links, h.agents), carries(ctx, h.links)
 	}
 	for range 3 {
-		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Models: untold(h.offers)}
+		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Carries: carry, Models: untold(h.offers)}
 		if s, err = h.Client.Sync(ctx, in); err != nil {
 			return s, err
 		}
@@ -311,11 +312,11 @@ func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
 			h.offers[code] = o
 		}
 		h.links = append([]proto.Link{}, s.Links...)
-		now := settings.linkAgents(h.links, h.agents)
-		if s.Runs == nil || (told != nil && reflect.DeepEqual(told, now)) {
+		now, can := settings.linkAgents(h.links, h.agents), carries(ctx, h.links)
+		if s.Runs == nil || (told != nil && reflect.DeepEqual(told, now) && slices.Equal(carry, can)) {
 			break
 		}
-		told = now
+		told, carry = now, can
 	}
 	return s, nil
 }
@@ -346,6 +347,9 @@ func (h *Helper) forget(ctx context.Context, run string) {
 		return // the run is still known here, so the next look tries again
 	} else if !gone {
 		h.Log.Info("a finished task left changes that are not committed; its copy stays", "task", s.Key, "folder", s.Copy.Root)
+	}
+	if s.Handed && s.Copy.Folder != "" && !h.Home.sharesCopy(s) {
+		go forgetCode(context.WithoutCancel(ctx), s.Copy.Folder, s.Chain)
 	}
 	_ = os.Remove(h.Home.runFile(run))
 	_ = os.Remove(h.Home.outboxFile(run))
@@ -426,16 +430,34 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 		if shared, ok := h.Home.copyInChain(s.Chain); ok {
 			shared.Branch = shared.CurrentBranch(ctx)
 			s.Copy = shared
-		} else if !c.Chain.First {
+		} else if !c.Chain.First && c.Chain.From == nil {
 			return Outcome{Status: proto.Failed, Failure: "copy_gone", Detail: "The copy of the project the earlier stages worked in is no longer known on this computer."}
 		}
 	}
 	// A single run may get its branch back in a new copy (PrepareCopy). A stage would work without what the
 	// others did not commit, or on a branch they have left, and nobody would notice.
-	if c.Chain != nil && !c.Chain.First && !s.Copy.exists(ctx) {
+	if c.Chain != nil && !c.Chain.First && c.Chain.From == nil && !s.Copy.exists(ctx) {
 		return Outcome{Status: proto.Failed, Failure: "copy_gone", Detail: cut("The copy was in "+s.Copy.Root, proto.MaxFailure)}
 	}
-	place, err := h.Home.PrepareCopy(ctx, s.Copy, c.Link.Folder, project, c.Task.Key, c.Run)
+	name := c.Task.Key
+	if c.Chain != nil && c.Chain.Carry && len(c.Chain.ID) >= 4 {
+		name += "-" + c.Chain.ID[:4] // the branch goes to computers where this name must be free
+	}
+	var place Copy
+	var err error
+	// The same commit again: the turn was cut off, and the agent may have worked on it since.
+	if c.Chain != nil && c.Chain.From != nil && (s.Took != c.Chain.From.Commit || !s.Copy.exists(ctx)) {
+		var kept string
+		if place, kept, err = h.Home.takeCode(ctx, s.Copy, c.Link.Folder, project, name, c.Run, c.Chain.ID, *c.Chain.From); err == nil {
+			s.Took = c.Chain.From.Commit
+		}
+		if kept != "" {
+			h.Log.Info("the copy had changes that were not handed over; they are kept", "task", c.Task.Key, "ref", kept)
+			j.box.step("other", cut("Changes that were only on this computer are kept in Git: "+kept, proto.MaxDetail))
+		}
+	} else {
+		place, err = h.Home.PrepareCopy(ctx, s.Copy, c.Link.Folder, project, name, c.Run)
+	}
 	if err != nil {
 		var f *failure
 		if !errors.As(err, &f) {
@@ -496,6 +518,13 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 		h.Log.Warn("the turn failed", "task", c.Task.Key, "why", o.Failure, "stderr", o.Log)
 	}
 	o.Log = ""
+	if c.Chain != nil && c.Chain.Carry && s.Turn == c.Turn && o.Status != proto.Later && ctx.Err() == nil {
+		s.Handed = true
+		if o.Code, err = place.HandOver(ctx, c.Chain.ID); err != nil {
+			h.Log.Warn("the code was not handed over", "task", c.Task.Key, "error", err)
+			o.Code, o.CodeFailure = "", cut(err.Error(), proto.MaxFailure)
+		}
+	}
 	return o
 }
 
@@ -522,6 +551,7 @@ func (h *Helper) finished(j *job) {
 	if err := j.box.finish(proto.FinishRequest{
 		Turn: j.turn, ClientID: newID(), Status: o.Status, WakeIn: o.WakeIn, Message: o.Message, Options: o.Options, PullRequestURL: o.PullRequest,
 		Branch: branch, Failure: o.Failure, FailureDetail: o.Detail,
+		Code: o.Code, CodeFailure: o.CodeFailure,
 	}); err != nil {
 		h.Log.Error("writing down the end of a turn", "error", err)
 	}
