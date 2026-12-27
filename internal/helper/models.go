@@ -74,6 +74,11 @@ func claudeModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 			now = append(now, is)
 		}
 	}
+	for i, m := range now { // what the agent says about the version itself counts more
+		if at := slices.IndexFunc(others, func(x proto.Model) bool { return x.ID == m.ID }); at >= 0 {
+			now[i] = others[at]
+		}
+	}
 	models := []proto.Model{}
 	for _, m := range slices.Concat(moving, now, others) {
 		if i := slices.IndexFunc(models, func(x proto.Model) bool { return x.ID == m.ID }); i < 0 {

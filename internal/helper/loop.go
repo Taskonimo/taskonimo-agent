@@ -115,11 +115,17 @@ func (h *Helper) Run(ctx context.Context) error {
 	var scan chan []Found
 	var asked chan map[string]offer
 	wish := "" // what is being asked now is for this one
+	asking, enough := context.WithCancel(ctx)
+	defer func() { // no question goes on after the helper
+		if enough(); asked != nil {
+			<-asked
+		}
+	}()
 	askModels := func() {
 		if asked != nil {
 			return
 		}
-		f := askAll(ctx, h.Config.Path, h.agents, h.offers, h.wanted != "")
+		f := askAll(asking, h.Config.Path, h.agents, h.offers, h.wanted != "")
 		if f == nil && h.wanted != "" { // no agent here has a list
 			f = func() map[string]offer { return nil }
 		}
