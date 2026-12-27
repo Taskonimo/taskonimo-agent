@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Taskonimo/taskonimo-agent/internal/proto"
@@ -24,7 +25,7 @@ type Agent struct {
 	// check says what is missing, as the rest of a sentence that begins with the name; "" when it can work.
 	check func(ctx context.Context, run runner) string
 	// models asks for the models it offers, where it has a command for that.
-	models func(ctx context.Context, run runner) ([]proto.Model, error)
+	models func(ctx context.Context, ask asker) ([]proto.Model, error)
 	// gone matches what it says about a conversation it does not have.
 	gone *regexp.Regexp
 	// Risk: it does everything the model wants on this computer without asking anybody. Such an agent
@@ -38,16 +39,49 @@ type Agent struct {
 // runner starts the program of an agent with arguments and answers its output.
 type runner func(ctx context.Context, args ...string) (string, error)
 
+// asker does the same with an input, which ends after it.
+type asker func(ctx context.Context, input string, args ...string) (string, error)
+
 const checkTime = 30 * time.Second
 
 func runnerOf(program, path string) runner {
 	return func(ctx context.Context, args ...string) (string, error) {
-		cmd := exec.CommandContext(ctx, program, args...)
-		cmd.Env = agentEnv(path)
-		cmd.WaitDelay = time.Second
-		out, err := cmd.Output()
-		return string(out), err
+		return ask(ctx, program, path, "", "", args)
 	}
+}
+
+// askerOf asks in an empty folder. In the one the helper was started from there may be settings of a
+// project, and an agent runs commands they name. It is not in the common temporary folder, where others
+// could put such settings above it.
+func askerOf(program, path string) asker {
+	return func(ctx context.Context, input string, args ...string) (string, error) {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
+		}
+		if err := os.MkdirAll(cache, 0o700); err != nil {
+			return "", err
+		}
+		dir, err := os.MkdirTemp(cache, "taskonimo-agent-")
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		return ask(ctx, program, path, dir, input, args)
+	}
+}
+
+func ask(ctx context.Context, program, path, dir, input string, args []string) (string, error) {
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.Dir, cmd.Env = dir, agentEnv(path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // it ends with all it started
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
+	out, err := cmd.Output()
+	return string(out), err
 }
 
 // Agents in the order they are offered.
@@ -56,6 +90,7 @@ var Agents = []Agent{
 		Code: "claude", Name: "Claude Code", Install: "https://claude.com/claude-code",
 		programs: []string{"claude"}, places: []string{"~/.claude/local"},
 		driver: claude{}, check: checkClaude, gone: regexp.MustCompile("No conversation found"),
+		models: claudeModels,
 	},
 	{
 		Code: "codex", Name: "Codex", Install: "https://github.com/openai/codex",
@@ -104,6 +139,7 @@ var Agents = []Agent{
 		programs: []string{"muse"},
 		// In a folder it does not trust it starts no MCP server, also not ours, and does not say so.
 		driver: acp{args: []string{"acp", "--trust-workspace"}, env: []string{"MUSE_EXPERIMENTAL_ACP=on"}},
+		models: museModels,
 	},
 }
 

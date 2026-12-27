@@ -141,13 +141,20 @@ In a stage where you allowed it, the agent is told that it may merge. What this 
 ## Model and reasoning level
 
 A role in Taskonimo can name them. The agent gets exactly these, and a turn ends with an error that names the value when
-the agent does not have it. What cannot be seen from here:
+the agent does not have it.
+
+The form of a role offers the models the agents on your computers name themselves. The helper asks each installed agent
+once for each version of it and once a day, and again when you press "Refresh the list" there. That uses no model, starts
+none of your hooks and leaves no conversation.
+
+What cannot be seen from here:
 
 - Claude Code lowers a level its model does not have to the next one below.
 - For a role with a model Claude Code does not use the `fallbackModel` of your settings, and does not go on with another
   model when a safety check flags a request: the turn ends with an error instead.
 - Kiro does not say whether its model uses the level.
 - Muse Code takes a model but no level.
+- Muse Code has no list of models until you have used it once.
 - "Open in terminal" opens the conversation with the model you use yourself.
 
 ## Questions and permissions

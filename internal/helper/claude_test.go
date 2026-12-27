@@ -16,7 +16,8 @@ import (
 // fakeClaude writes a program that stands in for Claude Code.
 func fakeClaude(t *testing.T, script string) string {
 	t.Helper()
-	return fakeProgram(t, "claude", script)
+	// The question for its models is not a turn.
+	return fakeProgram(t, "claude", `case "$*" in *--no-session-persistence*) exit;; esac`+"\n"+script)
 }
 
 // fakeProgram writes a script. No other test may start a process meanwhile: it would inherit the file

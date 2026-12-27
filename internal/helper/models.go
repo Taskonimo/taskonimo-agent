@@ -19,14 +19,117 @@ import (
 
 const maxModels = 200
 
-func codexModels(ctx context.Context, run runner) ([]proto.Model, error) {
-	out, err := run(ctx, "debug", "models")
+// claudeModels asks a session that ends before anybody says something, so no model is used. It is not a
+// documented way: a version that does not know it answers with an error. The person's hooks and MCP servers
+// have no part in it, and it leaves no conversation.
+func claudeModels(ctx context.Context, ask asker) ([]proto.Model, error) {
+	const id = "taskonimo-models"
+	out, err := ask(ctx, `{"type":"control_request","request_id":"`+id+`","request":{"subtype":"list_models"}}`+"\n",
+		"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+		"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`, "--no-session-persistence")
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		Value    string   `json:"value"`
+		Resolved string   `json:"resolvedModel"`
+		Name     string   `json:"displayName"`
+		Levels   []string `json:"supportedEffortLevels"`
+		Disabled bool     `json:"disabled"`
+	}
+	var rows []row
+	for line := range strings.Lines(out) { // other events may come before the answer
+		var said struct {
+			Type     string `json:"type"`
+			Response struct {
+				ID       string `json:"request_id"`
+				Response struct {
+					Models []row `json:"models"`
+				} `json:"response"`
+			} `json:"response"`
+		}
+		if json.Unmarshal([]byte(line), &said) == nil && said.Type == "control_response" && said.Response.ID == id {
+			rows = said.Response.Response.Models
+		}
+	}
+	var moving, now, others []proto.Model // in this order: the newest versions before the older ones
+	for _, r := range rows {
+		if r.Disabled || r.Value == "" {
+			continue
+		}
+		m := proto.Model{ID: r.Value, Name: r.Name, Efforts: append([]string{}, r.Levels...)}
+		is := m
+		is.ID = r.Resolved
+		switch {
+		case r.Value == "default": // what a role without a model gets; its name is not one of a model
+			is.Name = ""
+		case r.Resolved == "" || strings.HasPrefix(r.Resolved, r.Value): // the same, perhaps with a date
+			others = append(others, m)
+			continue
+		default: // "opus": today this one, some day another
+			m.Newest = true
+			moving = append(moving, m)
+		}
+		if is.ID != "" {
+			now = append(now, is)
+		}
+	}
+	for i, m := range now { // what the agent says about the version itself counts more
+		if at := slices.IndexFunc(others, func(x proto.Model) bool { return x.ID == m.ID }); at >= 0 {
+			now[i] = others[at]
+		}
+	}
+	models := []proto.Model{}
+	for _, m := range slices.Concat(moving, now, others) {
+		if i := slices.IndexFunc(models, func(x proto.Model) bool { return x.ID == m.ID }); i < 0 {
+			models = append(models, m)
+		} else if models[i].Name == "" {
+			models[i].Name = m.Name
+		}
+	}
+	return models, nil
+}
+
+// museModels asks its server on stdio, which opens no conversation for this. It names levels too, but
+// "muse acp" takes none.
+func museModels(ctx context.Context, ask asker) ([]proto.Model, error) {
+	out, err := ask(ctx, `{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"clientInfo":{"name":"taskonimo_agent","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"initialized","params":{}}
+{"jsonrpc":"2.0","id":"2","method":"model/list","params":{}}
+`, "serve", "--no-session-log")
+	if err != nil {
+		return nil, err
+	}
+	var models []proto.Model
+	for line := range strings.Lines(out) {
+		var said struct {
+			ID     any `json:"id"`
+			Result struct {
+				Models []struct {
+					ID   string `json:"modelId"`
+					Name string `json:"displayLabel"`
+				} `json:"models"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(line), &said) != nil || said.ID != "2" {
+			continue
+		}
+		for _, m := range said.Result.Models {
+			models = append(models, proto.Model{ID: m.ID, Name: m.Name, Efforts: []string{}})
+		}
+	}
+	return models, nil
+}
+
+func codexModels(ctx context.Context, ask asker) ([]proto.Model, error) {
+	out, err := ask(ctx, "", "debug", "models")
 	if err != nil {
 		return nil, err
 	}
 	var all struct {
 		Models []struct {
 			ID         string `json:"slug"`
+			Name       string `json:"display_name"`
 			Visibility string `json:"visibility"`
 			Levels     []struct {
 				Effort string `json:"effort"`
@@ -41,7 +144,7 @@ func codexModels(ctx context.Context, run runner) ([]proto.Model, error) {
 		if m.Visibility == "hide" {
 			continue
 		}
-		model := proto.Model{ID: m.ID, Efforts: []string{}}
+		model := proto.Model{ID: m.ID, Name: m.Name, Efforts: []string{}}
 		for _, l := range m.Levels {
 			model.Efforts = append(model.Efforts, l.Effort)
 		}
@@ -53,8 +156,8 @@ func codexModels(ctx context.Context, run runner) ([]proto.Model, error) {
 // kiroEfforts are those of "kiro-cli acp --help". It takes any other word too and says nothing.
 var kiroEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 
-func kiroModels(ctx context.Context, run runner) ([]proto.Model, error) {
-	out, err := run(ctx, "chat", "--list-models", "--format", "json")
+func kiroModels(ctx context.Context, ask asker) ([]proto.Model, error) {
+	out, err := ask(ctx, "", "chat", "--list-models", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -73,16 +176,20 @@ func kiroModels(ctx context.Context, run runner) ([]proto.Model, error) {
 	return models, nil
 }
 
-var antigravityModel = regexp.MustCompile(`(?m)^([a-z0-9][a-z0-9.-]*?)(?:-(low|medium|high|xhigh))?\t`)
+var antigravityModel = regexp.MustCompile(`(?m)^([a-z0-9][a-z0-9.-]*?)(?:-(low|medium|high|xhigh))?\t(.*)`)
 
 // antigravityModels: the command names every model with every level (gemini-x-high), a session takes the
 // two apart.
-func antigravityModels(ctx context.Context, run runner) (models []proto.Model, err error) {
-	out, err := run(ctx, "models")
+func antigravityModels(ctx context.Context, ask asker) (models []proto.Model, err error) {
+	out, err := ask(ctx, "", "models")
 	for _, m := range antigravityModel.FindAllStringSubmatch(out, -1) {
 		i := slices.IndexFunc(models, func(x proto.Model) bool { return x.ID == m[1] })
 		if i < 0 {
-			models, i = append(models, proto.Model{ID: m[1], Efforts: []string{}}), len(models)
+			name := m[3]
+			if at := strings.LastIndex(name, " ("); m[2] != "" && at > 0 { // "Gemini X (High)"
+				name = name[:at]
+			}
+			models, i = append(models, proto.Model{ID: m[1], Name: strings.TrimSpace(name), Efforts: []string{}}), len(models)
 		}
 		if m[2] != "" {
 			models[i].Efforts = append(models[i].Efforts, m[2])
@@ -93,8 +200,8 @@ func antigravityModels(ctx context.Context, run runner) (models []proto.Model, e
 
 var grokModel = regexp.MustCompile(`(?m)^\s+(?:[*-]\s+)?(grok[\w.:-]*)(?:\s|$)`)
 
-func grokModels(ctx context.Context, run runner) (models []proto.Model, err error) {
-	out, err := run(ctx, "models")
+func grokModels(ctx context.Context, ask asker) (models []proto.Model, err error) {
+	out, err := ask(ctx, "", "models")
 	_, list, _ := strings.Cut(out, "Available models:")
 	for _, m := range grokModel.FindAllStringSubmatch(list, -1) {
 		models = append(models, proto.Model{ID: m[1], Efforts: []string{}})
@@ -105,8 +212,8 @@ func grokModels(ctx context.Context, run runner) (models []proto.Model, err erro
 var openCodeModel = regexp.MustCompile(`(?m)^[\w.-]+/[\w./:@-]+$`)
 
 // openCodeModels asks a private server of OpenCode: the command alone would leave a service running.
-func openCodeModels(ctx context.Context, run runner) (models []proto.Model, err error) {
-	out, err := run(ctx, "models", "--standalone")
+func openCodeModels(ctx context.Context, ask asker) (models []proto.Model, err error) {
+	out, err := ask(ctx, "", "models", "--standalone")
 	for _, id := range openCodeModel.FindAllString(out, -1) {
 		models = append(models, proto.Model{ID: id, Efforts: []string{}})
 	}
@@ -131,9 +238,9 @@ func (o offer) stale(program string, version time.Time) bool {
 	return o.program != program || !o.version.Equal(version) || time.Since(o.asked) > wait
 }
 
-// ask asks the agents whose lists are not known, all at once, and answers what they said. nil: there is
-// nothing to ask.
-func ask(ctx context.Context, path string, agents []Found, known map[string]offer) func() map[string]offer {
+// askAll asks the agents whose lists are not known, or with again all of them, at once, and answers what
+// they said. nil: there is nothing to ask.
+func askAll(ctx context.Context, path string, agents []Found, known map[string]offer, again bool) func() map[string]offer {
 	due := map[string]offer{}
 	var who []Found
 	for _, f := range agents {
@@ -141,7 +248,7 @@ func ask(ctx context.Context, path string, agents []Found, known map[string]offe
 			continue
 		}
 		info, err := os.Stat(f.Program)
-		if err != nil || !known[f.Code].stale(f.Program, info.ModTime()) {
+		if err != nil || (!again && !known[f.Code].stale(f.Program, info.ModTime())) {
 			continue
 		}
 		due[f.Code] = offer{program: f.Program, version: info.ModTime(), asked: time.Now()}
@@ -157,7 +264,7 @@ func ask(ctx context.Context, path string, agents []Found, known map[string]offe
 		var wg sync.WaitGroup
 		for i, f := range who {
 			wg.Go(func() {
-				if models, err := f.models(ctx, runnerOf(f.Program, path)); err == nil {
+				if models, err := f.models(ctx, askerOf(f.Program, path)); err == nil {
 					said[i] = models[:min(len(models), maxModels)]
 				}
 			})

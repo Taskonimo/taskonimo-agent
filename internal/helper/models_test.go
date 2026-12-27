@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,12 +16,21 @@ import (
 
 // The answers are cut from those of the real programs.
 var modelAnswers = map[string]struct{ args, out, want string }{
+	"claude": {"--print --verbose --input-format stream-json --output-format stream-json --strict-mcp-config --settings {\"disableAllHooks\":true} --no-session-persistence", `{"type":"system","subtype":"hook_started"}
+{"type":"control_response","response":{"subtype":"success","request_id":"other","response":{"models":[{"value":"no"}]}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"taskonimo-models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","supportedEffortLevels":["low","max"]},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","max"]},{"value":"sonnet[1m]","resolvedModel":"claude-sonnet-5-6[1m]","displayName":"Sonnet (1M context)","supportedEffortLevels":["low"]},{"value":"claude-haiku-4-5","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku 4.5"},{"value":"fable","resolvedModel":"claude-fable-5-1","displayName":"Fable 5.1"},{"value":"claude-fable-5-1","resolvedModel":"claude-fable-5-1","displayName":"Fable 5.1 itself"},{"value":"next","resolvedModel":"claude-next","displayName":"Next","disabled":true}]}}}
+`,
+		"opus=Opus 5.6*[low max] sonnet[1m]=Sonnet (1M context)*[low] fable=Fable 5.1*[] claude-opus-5-6=Opus 5.6[low max] claude-sonnet-5-6[1m]=Sonnet (1M context)[low] claude-fable-5-1=Fable 5.1 itself[] claude-haiku-4-5=Haiku 4.5[]"},
+	"muse": {"serve --no-session-log", `{"jsonrpc":"2.0","id":"1","result":{"serverInfo":{"name":"muse"}}}
+{"jsonrpc":"2.0","method":"news","params":{}}
+{"jsonrpc":"2.0","id":"2","result":{"models":[{"modelId":"muse-ember-1.1","displayLabel":"Muse Ember 1.1","variants":["low"]}]}}
+`, "muse-ember-1.1=Muse Ember 1.1[]"},
 	"codex": {"debug models", `{"models":[
 {"slug":"gpt-reserve","visibility":"hide","supported_reasoning_levels":[{"effort":"low"}]},
-{"slug":"gpt-6-luna","visibility":"list","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"xhigh"}]},
-{"slug":"gpt-x","visibility":"list"}]}`, "gpt-6-luna[low xhigh] gpt-x[]"},
-	"antigravity": {"models", "Fetching available models...\ngemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\ngemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\nplain\tPlain\n",
-		"gemini-helium[high low] gemini-4-hydrogen[xhigh] plain[]"},
+{"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"xhigh"}]},
+{"slug":"gpt-x","visibility":"list"}]}`, "gpt-6-luna=GPT-6-Luna[low xhigh] gpt-x[]"},
+	"antigravity": {"models", "Fetching available models...\ngemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\ngemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\nplain\tPlain (beta)\n",
+		"gemini-helium=Gemini Helium[high low] gemini-4-hydrogen=Gemini Hydrogen[xhigh] plain=Plain (beta)[]"},
 	"grok":     {"models", "You are logged in with grok.com.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-code\n", "grok-4.7[] grok-code[]"},
 	"opencode": {"models --standalone", "opencode/big-pickle\nopenrouter/a/b:free\n", "opencode/big-pickle[] openrouter/a/b:free[]"},
 	"kiro": {"chat --list-models --format json", `{"models":[{"model_name":"auto","model_id":"auto","rate_unit":"Credit"},{"model_id":"glm-5"}],"default_model":"auto"}`,
@@ -36,7 +47,7 @@ func TestModels(t *testing.T) {
 			continue
 		}
 		say := func(out string, err error) string {
-			models, _ := a.models(context.Background(), func(_ context.Context, args ...string) (string, error) {
+			models, _ := a.models(context.Background(), func(_ context.Context, _ string, args ...string) (string, error) {
 				if strings.Join(args, " ") != c.args {
 					t.Errorf("%s is asked with %q", a.Code, args)
 				}
@@ -47,7 +58,14 @@ func TestModels(t *testing.T) {
 				if m.Efforts == nil {
 					t.Errorf("%s: %s has null for its levels", a.Code, m.ID)
 				}
-				got = append(got, m.ID+fmt.Sprint(m.Efforts))
+				name := m.ID
+				if m.Name != "" {
+					name += "=" + m.Name
+				}
+				if m.Newest {
+					name += "*"
+				}
+				got = append(got, name+fmt.Sprint(m.Efforts))
 			}
 			return strings.Join(got, " ")
 		}
@@ -101,6 +119,100 @@ func TestModelsAreTold(t *testing.T) {
 		t.Fatal(err)
 	}
 	until(t, "the new list", func() bool { return fmt.Sprint(told()) == "[gpt-1 gpt-2]" })
+}
+
+// TestModelsAskedAgain: when the person wants it, all agents are asked although their lists are new, and the
+// server hears that it is done, also when nothing changed.
+func TestModelsAskedAgain(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	codex, _ := agentOf("codex")
+	fake := fakeProgram(t, "codex", `echo x >> '`+h.path("asked")+`'; cat '`+h.path("list")+`'`)
+	list := func(model string) {
+		if err := os.WriteFile(h.path("list"), []byte(`{"models":[{"slug":"`+model+`"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list("gpt-1")
+	s.find = func(string) []Found { return []Found{{Agent: codex, Program: fake}} }
+	startHelper(t, h, s)
+	told := func() (models []string, done int) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, in := range s.asked {
+			for _, m := range in.Models["codex"] {
+				models = append(models, m.ID)
+			}
+			if in.ModelsAsked != "" {
+				done++
+			}
+			if !in.AsksModels {
+				t.Error("the helper does not say that it can ask again")
+			}
+		}
+		return models, done
+	}
+	until(t, "the first list", func() bool { m, _ := told(); return len(m) == 1 })
+	list("gpt-2")
+	s.set(func() { s.askModels = "first" })
+	until(t, "the new list", func() bool { m, n := told(); return fmt.Sprint(m) == "[gpt-1 gpt-2]" && n == 1 })
+	s.set(func() { s.askModels = "second" })
+	until(t, "the end without news", func() bool { _, n := told(); return n == 2 })
+	time.Sleep(700 * time.Millisecond) // two more looks
+	if m, n := told(); fmt.Sprint(m) != "[gpt-1 gpt-2]" || n != 2 || strings.Count(text(h, "asked"), "x") != 3 {
+		t.Errorf("told %v, done %d times, asked %q", m, n, text(h, "asked"))
+	}
+	s.set(func() { s.find, s.askModels = func(string) []Found { return nil }, "third" })
+	until(t, "the end without agents", func() bool { _, n := told(); return n == 3 })
+}
+
+// TestModelsWishedMeanwhile: a wish that comes while the agents are asked for an earlier one is not done with it.
+func TestModelsWishedMeanwhile(t *testing.T) {
+	h, repo := newHome(t), newRepo(t)
+	s := newFakeServer(t, repo)
+	codex, _ := agentOf("codex")
+	fake := fakeProgram(t, "codex", `echo x >> '`+h.path("asked")+`'; sleep 1; echo '{"models":[{"slug":"gpt-1"}]}'`)
+	s.find = func(string) []Found { return []Found{{Agent: codex, Program: fake}} }
+	asked := func() int { return strings.Count(text(h, "asked"), "x") }
+	startHelper(t, h, s)
+	s.set(func() { s.askModels = "first" })
+	until(t, "asked for the first wish", func() bool { return asked() == 2 })
+	s.set(func() { s.askModels = "second" })
+	until(t, "the second is done", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.asked[len(s.asked)-1].ModelsAsked == "second"
+	})
+	if asked() != 3 {
+		t.Errorf("asked %d times, want 3", asked())
+	}
+}
+
+// TestAskedInAnEmptyFolder: an agent does not see the project the helper was started from, and what it
+// started ends with it.
+func TestAskedInAnEmptyFolder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+	out, err := askerOf(fakeProgram(t, "codex", `pwd; ls -A`), os.Getenv("PATH"))(context.Background(), "")
+	dir, more, _ := strings.Cut(out, "\n")
+	if err != nil || !strings.Contains(dir, "taskonimo-agent-") || more != "" {
+		t.Errorf("asked in %q with %q: %v", dir, more, err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the folder is still there: %v", err)
+	}
+	child := t.TempDir() + "/child"
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := askerOf(fakeProgram(t, "codex", `sleep 60 & echo $! > '`+child+`'; wait`), os.Getenv("PATH"))(ctx, ""); err == nil {
+		t.Error("it was not ended")
+	}
+	raw, _ := os.ReadFile(child)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if pid == 0 {
+		t.Fatal("it did not start")
+	}
+	until(t, "the end of its child", func() bool { return syscall.Kill(pid, 0) != nil })
 }
 
 func TestStaleModels(t *testing.T) {
