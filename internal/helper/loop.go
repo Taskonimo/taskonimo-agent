@@ -38,6 +38,8 @@ type Helper struct {
 
 	agents   []Found
 	offers   map[string]offer // by agent
+	wanted   bool             // the server wants all agents asked for their models again
+	did      bool             // they were, and the server does not know yet
 	links    []proto.Link     // as the server said last
 	scanned  time.Time
 	looks    chan struct{}
@@ -112,9 +114,17 @@ func (h *Helper) Run(ctx context.Context) error {
 	h.scanned = time.Now()
 	var scan chan []Found
 	var asked chan map[string]offer
+	all := false // that is what is being asked now
 	askModels := func() {
-		if f := ask(ctx, h.Config.Path, h.agents, h.offers); asked == nil && f != nil {
-			asked = make(chan map[string]offer, 1)
+		if asked != nil {
+			return
+		}
+		f := askAll(ctx, h.Config.Path, h.agents, h.offers, h.wanted)
+		if f == nil && h.wanted { // no agent here has a list
+			f = func() map[string]offer { return nil }
+		}
+		if f != nil {
+			all, asked = h.wanted, make(chan map[string]offer, 1)
 			go func(said chan<- map[string]offer) { said <- f() }(asked)
 		}
 	}
@@ -149,15 +159,23 @@ func (h *Helper) Run(ctx context.Context) error {
 			askModels()
 		case said := <-asked:
 			asked = nil
-			if heard(h.offers, said) {
+			news := heard(h.offers, said)
+			if all { // a wish that came meanwhile is done with it
+				h.wanted, h.did = false, true
+			}
+			if news || all {
 				h.look()
 			}
+			askModels()
 		case <-h.looks:
 			err := h.step(ctx)
 			if errors.Is(err, ErrRevoked) {
 				return err
 			}
 			h.next(err)
+			if h.wanted {
+				askModels()
+			}
 		case <-h.ends:
 			if ctx.Err() != nil { // the helper ends, not the turn: it goes on after the next start
 				return nil
@@ -302,7 +320,7 @@ func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
 		told, carry = settings.linkAgents(h.links, h.agents), carries(ctx, h.links)
 	}
 	for range 3 {
-		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Carries: carry, Models: untold(h.offers)}
+		in := proto.SyncRequest{Known: h.Home.knownRuns(), Agents: ready(h.agents), LinkAgents: told, Carries: carry, Models: untold(h.offers), ModelsAsked: h.did}
 		if s, err = h.Client.Sync(ctx, in); err != nil {
 			return s, err
 		}
@@ -311,6 +329,7 @@ func (h *Helper) sync(ctx context.Context) (s proto.SyncAnswer, err error) {
 			o.told = true
 			h.offers[code] = o
 		}
+		h.did, h.wanted = false, s.AskModels
 		h.links = append([]proto.Link{}, s.Links...)
 		now, can := settings.linkAgents(h.links, h.agents), carries(ctx, h.links)
 		if s.Runs == nil || (told != nil && reflect.DeepEqual(told, now) && slices.Equal(carry, can)) {

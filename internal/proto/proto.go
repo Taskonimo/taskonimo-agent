@@ -54,10 +54,17 @@ type SyncRequest struct {
 	LinkAgents map[string][]string `json:"linkAgents,omitzero"`
 	// Models is what an agent offers, by its code, when it changed.
 	Models map[string][]Model `json:"models,omitempty"`
+	// AsksModels: this helper asks the agents again when the server says AskModels. ModelsAsked: it did.
+	AsksModels  bool `json:"asksModels,omitempty"`
+	ModelsAsked bool `json:"modelsAsked,omitempty"`
 }
 
 type Model struct {
-	ID      string   `json:"id"`
+	ID string `json:"id"`
+	// Name is what a person knows it by, where the agent has another name for it.
+	Name string `json:"name,omitempty"`
+	// Newest: the agent keeps ID for its newest model of a kind, and Name is what that is now.
+	Newest  bool     `json:"newest,omitempty"`
 	Efforts []string `json:"efforts"` // its reasoning levels, where the agent tells them
 }
 
@@ -71,7 +78,8 @@ type SyncAnswer struct {
 	Runs      []string `json:"runs"` // all runs at work here; null from a server that knows only one
 	Ended     []string `json:"ended"`
 	Claimable bool     `json:"claimable"`
-	LookIn    int      `json:"lookIn,omitempty"` // seconds until a run that waits for its time can be taken
+	LookIn    int      `json:"lookIn,omitempty"`    // seconds until a run that waits for its time can be taken
+	AskModels bool     `json:"askModels,omitempty"` // the person wants the lists of models read again
 }
 
 // AtWork are the runs this computer should be working on.

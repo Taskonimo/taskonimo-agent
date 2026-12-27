@@ -198,3 +198,27 @@ func answerMCP(w http.ResponseWriter, r *http.Request, task func() string) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(in.ID)+`,"result":`+result+`}`)
 }
+
+// TestRealModels asks every agent that is installed here for its models. No model is used.
+//
+//	go test -tags real -count=1 -v -run TestRealModels ./internal/helper
+func TestRealModels(t *testing.T) {
+	for _, a := range Agents {
+		t.Run(a.Code, func(t *testing.T) {
+			t.Parallel()
+			program := a.find(os.Getenv("PATH"))
+			if program == "" {
+				t.Skip("not installed")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), checkTime)
+			defer cancel()
+			models, err := a.models(ctx, askerOf(program, os.Getenv("PATH")))
+			if err != nil || len(models) == 0 {
+				t.Fatalf("no list: %v", err)
+			}
+			for _, m := range models {
+				t.Logf("%-32s %-24s newest %-5v %v", m.ID, m.Name, m.Newest, m.Efforts)
+			}
+		})
+	}
+}

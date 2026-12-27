@@ -143,7 +143,7 @@ func (c *Client) Poll(ctx context.Context, deviceCode string) (out proto.PollAns
 
 // Sync tells what is here. Known and Agents are never sent as null.
 func (c *Client) Sync(ctx context.Context, in proto.SyncRequest) (out proto.SyncAnswer, err error) {
-	in.HelperVersion, in.Parallel, in.Chains = Version, true, true
+	in.HelperVersion, in.Parallel, in.Chains, in.AsksModels = Version, true, true, true
 	if in.Known == nil {
 		in.Known = []string{}
 	}

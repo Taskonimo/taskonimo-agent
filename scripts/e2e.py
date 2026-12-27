@@ -14,6 +14,14 @@ if args == ["--help"]:
     print("--json-schema --permission-prompts --strict-mcp-config --session-id\n --effort <level>  Level (low, high)"); sys.exit()
 if args[:2] == ["auth", "status"]:
     print('{"loggedIn": true}'); sys.exit()
+if "--no-session-persistence" in args:  # the question for its models
+    if json.loads(sys.stdin.read())["request"] != {"subtype": "list_models"}:
+        sys.exit("not the question for the models")
+    newest = pathlib.Path(__file__).parent / "newest"
+    name = newest.read_text() if newest.exists() else "5.5"
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": "taskonimo-models", "response": {"models": [
+        {"value": "opus", "resolvedModel": "claude-opus-" + name.replace(".", "-"), "displayName": "Opus " + name, "supportedEffortLevels": ["low", "high"]}]}}}))
+    sys.exit()
 value = lambda name: args[args.index(name) + 1]
 resume = "--resume" in args
 talk = pathlib.Path(__file__).parent / ("talk-" + value("--resume" if resume else "--session-id"))
@@ -338,7 +346,13 @@ try:
         until(why, lambda: now()["state"], "failed")
         check("it is named", (now()["private"]["failure"], now()["private"]["failureDetail"]), (why, model or effort))
     models = me("GET", "/api/me/agent-roles")["models"]
-    check("the page knows the models", [(m["agent"], m["id"], m["efforts"]) for m in models], [("codex", "gpt-e2e", ["high"])])
+    listed = lambda all: sorted((m["agent"], m["id"], m["name"], m["newest"], m["efforts"]) for m in all)
+    check("the page knows the models", listed(models), [
+        ("claude", "claude-opus-5-5", "Opus 5.5", False, ["low", "high"]), ("claude", "opus", "Opus 5.5", True, ["low", "high"]), ("codex", "gpt-e2e", None, False, ["high"])])
+    (BIN / "newest").write_text("5.6")
+    me("POST", "/api/me/agent-models/refresh")
+    until("asked again, the agents tell the new ones", lambda: [m["id"] for m in me("GET", "/api/me/agent-roles")["models"] if m["agent"] == "claude"], ["opus", "claude-opus-5-6"])
+    until("and nobody waits any more", lambda: {c["modelLists"] for c in me("GET", "/api/me/computers")["items"]}, {"ready"})
 
     in_repo = lambda *args: subprocess.run([AGENT, *args], cwd=REPO, env=ENV, check=True, capture_output=True, text=True).stdout
     agents = lambda: next(l for c in computers() for l in c["links"] if l["id"] == link)["agents"]
