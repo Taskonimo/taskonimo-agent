@@ -85,7 +85,7 @@ func TestChainWithoutItsCopy(t *testing.T) {
 	startHelper(t, h, s)
 	s.give(runA, "WEB-1")
 	until(t, "the turn fails", func() bool { return len(s.run(runA).ends) == 1 })
-	if e := s.run(runA).ends[0]; e.Status != proto.Failed || e.Failure != "copy_failed" || !strings.Contains(e.FailureDetail, "earlier stages") {
+	if e := s.run(runA).ends[0]; e.Status != proto.Failed || e.Failure != "copy_gone" || !strings.Contains(e.FailureDetail, "earlier stages") {
 		t.Errorf("the end %+v", e)
 	}
 	if text(h, "started") != "" || strings.Contains(text(h, "prompts"), "WEB-1") {
@@ -115,7 +115,7 @@ func TestChainCopyDeleted(t *testing.T) {
 	s.give(runA, "WEB-1")
 	until(t, "the first stage fails", func() bool { return len(s.run(runA).ends) == 2 })
 	for _, e := range []proto.FinishRequest{s.run(runB).ends[0], s.run(runA).ends[1]} {
-		if e.Failure != "copy_failed" || !strings.Contains(e.FailureDetail, "is gone: "+root) {
+		if e.Failure != "copy_gone" || !strings.Contains(e.FailureDetail, "was in "+root) {
 			t.Errorf("the end %+v", e)
 		}
 	}
@@ -179,12 +179,16 @@ func TestLater(t *testing.T) {
 	if e := s.run(runA).ends[0]; e.Status != proto.Later || e.WakeIn != 7 || e.Message != "CI is running" {
 		t.Errorf("the end %+v", e)
 	}
-	next(t, h, result(answerDone))
+	next(t, h, `while [ ! -e "$DIR/go" ]; do sleep 0.05; done; `+result(answerDone))
 	s.give(runA, "WEB-1")
-	until(t, "it goes on", func() bool { return len(s.run(runA).ends) == 2 })
-	if h.loadRun(runA).Waits {
-		t.Error("it is remembered as waiting after it went on")
+	until(t, "it works again", func() bool { return h.loadRun(runA).Turn == 2 })
+	if h.loadRun(runA).Waits { // else a turn after a stop would say that it was waiting
+		t.Error("it is remembered as waiting while it works")
 	}
+	if err := os.WriteFile(h.path("go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "it goes on", func() bool { return len(s.run(runA).ends) == 2 })
 	if prompts := strings.Split(text(h, "prompts"), "---\n"); !strings.HasPrefix(prompts[1], "You were waiting for something.") {
 		t.Errorf("the prompt %q", prompts[1])
 	}

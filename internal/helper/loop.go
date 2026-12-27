@@ -427,13 +427,13 @@ func (h *Helper) work(ctx context.Context, j *job, c proto.ClaimAnswer, agents [
 			shared.Branch = shared.CurrentBranch(ctx)
 			s.Copy = shared
 		} else if !c.Chain.First {
-			return Outcome{Status: proto.Failed, Failure: "copy_failed", Detail: "The copy of the project the earlier stages worked in is no longer known on this computer."}
+			return Outcome{Status: proto.Failed, Failure: "copy_gone", Detail: "The copy of the project the earlier stages worked in is no longer known on this computer."}
 		}
 	}
 	// A single run may get its branch back in a new copy (PrepareCopy). A stage would work without what the
 	// others did not commit, or on a branch they have left, and nobody would notice.
 	if c.Chain != nil && !c.Chain.First && !s.Copy.exists(ctx) {
-		return Outcome{Status: proto.Failed, Failure: "copy_failed", Detail: cut("The copy of the project the earlier stages worked in is gone: "+s.Copy.Root+". What they committed is still in the repository. Start the task again.", proto.MaxFailure)}
+		return Outcome{Status: proto.Failed, Failure: "copy_gone", Detail: cut("The copy was in "+s.Copy.Root, proto.MaxFailure)}
 	}
 	place, err := h.Home.PrepareCopy(ctx, s.Copy, c.Link.Folder, project, c.Task.Key, c.Run)
 	if err != nil {
