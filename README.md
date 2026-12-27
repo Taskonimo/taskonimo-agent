@@ -82,7 +82,8 @@ you accept that, for example on a separate computer or in a container.
   ```
 
 A change counts from the next turn of an agent, without a restart. `enable AGENT --project` and
-`disable AGENT --project`, run in the folder of a project, write `projects` for you.
+`disable AGENT --project`, run in the folder of a project, write `projects` for you. `disable AGENT` without `--project`
+switches the agent off for every project. `status` names the entries of `projects` that belong to no connected project.
 
 ## Several agents at once
 
@@ -106,6 +107,8 @@ A role in Taskonimo can name them. The agent gets exactly these, and a turn ends
 the agent does not have it. What cannot be seen from here:
 
 - Claude Code lowers a level its model does not have to the next one below.
+- For a role with a model Claude Code does not use the `fallbackModel` of your settings, and does not go on with another
+  model when a safety check flags a request: the turn ends with an error instead.
 - Kiro does not say whether its model uses the level.
 - Muse Code takes a model but no level.
 - "Open in terminal" opens the conversation with the model you use yourself.
