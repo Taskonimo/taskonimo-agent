@@ -136,7 +136,7 @@ An agent that waits for something, such as the checks of a pull request, can end
 free until then, and the program starts it again in the same conversation. How it looks at the checks is up to the agent
 and the tools of this computer: the program knows no Git host.
 
-Whether an agent may merge is up to the instructions you give it in Taskonimo. What this computer does not allow stays
+Whether an agent may merge is up to the instructions it gets in Taskonimo. What this computer does not allow stays
 refused.
 
 ## Model and reasoning level
