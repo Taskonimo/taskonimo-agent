@@ -304,6 +304,25 @@ func TestOurTool(t *testing.T) {
 	}
 }
 
+// TestGrokAsks: a call of Grok 2 in the messages it sends, up to its question and our answer.
+func TestGrokAsks(t *testing.T) {
+	for name, want := range map[string]string{"taskonimo_run__get_task": "yes", "taskonimo__get_task": "no", "mail__send": "no"} {
+		var steps []string
+		c := &acpTalk{t: Turn{Copy: Copy{Root: t.TempDir()}, OnStep: func(step, detail string) { steps = append(steps, step+" "+detail) }}, tools: map[string]*acpTool{}, live: true}
+		use := `"_meta":{"x.ai/tool":{"name":"use_tool","kind":"use_tool"}}`
+		input := `"rawInput":{"variant":"MCPTool","tool_name":"` + name + `","tool_input":{"key":"taskonimo_run__get_task"}}`
+		c.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call","toolCallId":"1","title":"use_tool","rawInput":{"tool_name":"` + name + `"},` + use + `}}`))
+		c.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"1","kind":"other","title":"` + name + `","locations":[],` + input + `,` + use + `}}`))
+		got := c.permission(json.RawMessage(`{"toolCall":{"toolCallId":"1","kind":"other","title":"` + name + `",` + input + `,` + use + `},
+			"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}`))
+		c.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed","title":"` + name + `",` + input + `,"_meta":{"toolNotRun":"rejected"}}}`))
+		step := map[string]string{"yes": "taskonimo get task", "no": "other "}[want]
+		if got["optionId"] != want || len(steps) != 1 || steps[0] != step {
+			t.Errorf("%s: %v, steps %q", name, got, steps)
+		}
+	}
+}
+
 // TestOwnServer: the person's own server for Taskonimo is not ours: its tools act in their name.
 func TestOwnServer(t *testing.T) {
 	c := &acpTalk{t: Turn{Copy: Copy{Root: t.TempDir()}}}
@@ -315,6 +334,9 @@ func TestOwnServer(t *testing.T) {
 		var tool acpTool
 		if err := json.Unmarshal([]byte(raw), &tool); err != nil || c.harmless(&tool) {
 			t.Errorf("%s is allowed, %v", raw, err)
+		}
+		if step, detail, _ := c.describe(&tool); tool.Meta.Grok.Name != "" && step != "other" {
+			t.Errorf("%s is told as %s %q", raw, step, detail)
 		}
 	}
 	turn, _, _ := acpTurn(t, acp{}, "")

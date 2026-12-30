@@ -514,8 +514,11 @@ func (c *acpTalk) describe(tool *acpTool) (step, detail string, ok bool) {
 	if name, ok := tool.ours(); ok {
 		return "taskonimo", short(strings.ReplaceAll(name, "_", " ")), true
 	}
-	if tool.Meta.Grok.Name == "search_tool" { // how Grok finds out what a tool takes
+	switch tool.Meta.Grok.Name {
+	case "search_tool": // how Grok finds out what a tool takes
 		return "", "", false
+	case "use_tool": // of another server, whatever its name says
+		return "other", "", true
 	}
 	switch tool.Kind {
 	case "read":
