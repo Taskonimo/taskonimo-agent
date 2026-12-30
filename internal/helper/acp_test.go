@@ -284,6 +284,14 @@ func TestOurTool(t *testing.T) {
 		`{"name":"call_mcp_tool","kind":"execute","title":"mcp__taskonimo_run__get_task"}`:                                           "",
 		`{"name":"run_command","kind":"execute","rawInput":{"ServerName":"taskonimo_run","ToolName":"get_task","command":"x"}}`:      "",
 		`{"name":"run_command","kind":"execute","title":"taskonimo_run.get_task","rawInput":{"command":"taskonimo_run.get_task x"}}`: "",
+		// Grok 2, as it wrote them
+		`{"kind":"other","title":"taskonimo_run__get_task","rawInput":{"variant":"MCPTool","tool_name":"taskonimo_run__get_task","tool_input":{"key":"DEMO-1"}},"_meta":{"x.ai/tool":{"name":"use_tool"}}}`: "get task",
+		`{"kind":"other","title":"Search tools taskonimo_run__get_task","rawInput":{"variant":"SearchTool","query":"taskonimo_run__get_task"},"_meta":{"x.ai/tool":{"name":"search_tool"}}}`:                "",
+		`{"kind":"other","title":"mail__send","rawInput":{"tool_name":"mail__send","tool_input":{"tool_name":"taskonimo_run__get_task"}},"_meta":{"x.ai/tool":{"name":"use_tool"}}}`:                        "",
+		`{"kind":"other","title":"x","rawInput":{"tool_name":"mail__send","TOOL_NAME":"taskonimo_run__get_task"},"_meta":{"x.ai/tool":{"name":"use_tool"}}}`:                                                "",
+		`{"kind":"other","title":"x","rawInput":{"tool_name":"mail__taskonimo_run__get_task"},"_meta":{"x.ai/tool":{"name":"use_tool"}}}`:                                                                   "",
+		`{"kind":"execute","title":"x","rawInput":{"tool_name":"taskonimo_run__get_task","command":"x"},"_meta":{"x.ai/tool":{"name":"run_terminal_command"}}}`:                                             "",
+		`{"kind":"other","title":"x","rawInput":{"tool_name":"taskonimo_run__get_task"}}`:                                                                                                                   "",
 	} {
 		var tool acpTool
 		if err := json.Unmarshal([]byte(raw), &tool); err != nil {
@@ -302,6 +310,7 @@ func TestOwnServer(t *testing.T) {
 	for _, raw := range []string{
 		`{"name":"mcp__taskonimo__move_task","kind":"other"}`, `{"name":"taskonimo_move_task"}`, `{"name":"taskonimo.move_task","kind":"other"}`,
 		`{"name":"call_mcp_tool","kind":"execute","rawInput":{"ServerName":"taskonimo","ToolName":"move_task"}}`,
+		`{"kind":"other","title":"taskonimo__move_task","rawInput":{"tool_name":"taskonimo__move_task"},"_meta":{"x.ai/tool":{"name":"use_tool"}}}`,
 	} {
 		var tool acpTool
 		if err := json.Unmarshal([]byte(raw), &tool); err != nil || c.harmless(&tool) {

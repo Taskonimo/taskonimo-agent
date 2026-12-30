@@ -61,6 +61,33 @@ several, you choose one in the task. A newly installed or signed-in agent appear
 | OpenCode | `opencode` | **off until you enable it**: it runs every command without asking |
 | Kiro | `kiro` | **off until you enable it**: everything it asks about is allowed, because it cannot work otherwise |
 
+### Signing in with an API key
+
+Sign in with the agent's own command, such as `grok login` or `codex login`: it keeps the sign-in in a file, and this
+program finds it. A key that you only `export` in `~/.bashrc` or `~/.zshrc` does not work here. The agent sees it in your
+terminal, but this program is a service and does not read those files, so it says that the agent is not signed in.
+
+Keep the key in the settings of the agent instead. Codex stores it with `codex login --with-api-key`. Grok takes it for
+one model in `~/.grok/config.toml`; make that file readable only by you:
+
+```toml
+[model."grok-4.7"]
+api_key = "xai-..."
+
+[models]
+default = "grok-4.7"
+```
+
+On Linux you can also give the service a file with lines like `XAI_API_KEY=xai-...`. Run
+`systemctl --user edit taskonimo-agent`, add these two lines, then run `systemctl --user restart taskonimo-agent`:
+
+```ini
+[Service]
+EnvironmentFile=/home/ada/.config/agent-keys.env
+```
+
+Every agent, and every command it runs, can then read these keys.
+
 An agent reads text that other people wrote: tasks, comments, web pages. Such a text may try to make it do something
 else. The agents that are off by default have nothing between such a text and your computer, so enable them only where
 you accept that, for example on a separate computer or in a container.

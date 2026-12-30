@@ -76,6 +76,12 @@ type acpTool struct {
 		Path string `json:"path"`
 	} `json:"locations"`
 	Input json.RawMessage `json:"rawInput"`
+	// Grok gives no name; since version 2 it says here which of its own tools this is.
+	Meta struct {
+		Grok struct {
+			Name string `json:"name"`
+		} `json:"x.ai/tool"`
+	} `json:"_meta"`
 
 	told bool
 }
@@ -475,10 +481,17 @@ var (
 )
 
 // ours is the tool of Taskonimo that is called, by what the program says and not the model: its name, or
-// for Antigravity, which has one tool for all servers, what that tool is given.
+// for Antigravity and Grok, which have one tool for all servers, what that tool is given.
 func (tool *acpTool) ours() (name string, ok bool) {
 	if ourToolName.MatchString(tool.Name) {
 		return ourTool.FindStringSubmatch(tool.Name)[1], true
+	}
+	if tool.Meta.Grok.Name == "use_tool" {
+		in := map[string]json.RawMessage{} // only the very key that Grok reads: a struct takes TOOL_NAME too
+		called := ""
+		_ = json.Unmarshal(tool.Input, &in)
+		_ = json.Unmarshal(in["tool_name"], &called)
+		return strings.CutPrefix(called, ourServer+"__")
 	}
 	var in struct{ ServerName, ToolName string }
 	if tool.Name != "call_mcp_tool" || json.Unmarshal(tool.Input, &in) != nil || in.ServerName != ourServer {
@@ -500,6 +513,9 @@ func (c *acpTalk) describe(tool *acpTool) (step, detail string, ok bool) {
 	}
 	if name, ok := tool.ours(); ok {
 		return "taskonimo", short(strings.ReplaceAll(name, "_", " ")), true
+	}
+	if tool.Meta.Grok.Name == "search_tool" { // how Grok finds out what a tool takes
+		return "", "", false
 	}
 	switch tool.Kind {
 	case "read":
