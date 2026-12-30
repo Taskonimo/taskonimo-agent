@@ -217,8 +217,8 @@ task it came from. On Linux everything the agent started ends when the service o
 
 ## Development
 
-`mise run test`, `mise run build`. The messages exchanged with the server are in `internal/proto/testdata`, a copy of
-`api/agent/examples` of the Taskonimo repository.
+`mise run test`, `mise run build`. GitHub runs the tests on Linux and macOS for every pull request. The messages
+exchanged with the server are in `internal/proto/testdata`, a copy of `api/agent/examples` of the Taskonimo repository.
 
 `AGENT=codex go test -tags real -count=1 -v -run TestRealAgent ./internal/helper` gives a small task to an agent that is
 installed and signed in on this computer. It uses your account with the agent. Run it before a release for every agent.

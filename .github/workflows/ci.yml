@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Installs Go at the version pinned in mise.toml.
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5
+
+      - name: Formatted
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+
+      # The tests with the tag need a real agent and do not run here; they still have to compile.
+      - name: Vet
+        run: go vet ./... && go vet -tags real ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Build the files of a release
+        run: scripts/release.sh 0.0.0
