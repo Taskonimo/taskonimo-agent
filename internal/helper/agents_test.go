@@ -138,6 +138,13 @@ for a in "$@"; do printf '[%s]' "$a" >> args; done; cat > prompt; echo "$TASKONI
 	if args, _, _, err := turn.Agent.driver.command(turn); err != nil || !strings.HasSuffix(strings.Join(args, " "), " resume th-1 -") || strings.Contains(strings.Join(args, " "), "mail") {
 		t.Errorf("going on: %q, %v", args, err)
 	}
+	for help, want := range map[string]string{"--effort <LEVEL>": " --effort=low resume th-1 -", "Use --model and --effort to update": ` -c model_reasoning_effort="low" resume th-1 -`} {
+		turn, _, _ := drive(t, "codex", `[ "$*" = "exec --help" ] && echo "`+help+`"`)
+		turn.Effort, turn.Conversation, turn.Config.OwnMCPServers = "low", "th-1", true
+		if args, _, _, err := turn.Agent.driver.command(turn); err != nil || !strings.HasSuffix(strings.Join(args, " "), want) || strings.Count(strings.Join(args, " "), "effort") != 1 {
+			t.Errorf("a level, with %s in the help: %q, %v", help, args, err)
+		}
+	}
 	var schema any
 	if json.Unmarshal([]byte(codexSchema(answers{proto.Later})), &schema) != nil {
 		t.Error("the schema is no JSON")

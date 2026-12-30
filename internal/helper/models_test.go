@@ -291,7 +291,7 @@ func TestClaudeChoice(t *testing.T) {
 }
 
 func TestCodexChoice(t *testing.T) {
-	turn, _, _ := drive(t, "codex", `[ "$1" = mcp ] && echo "[]" && exit; echo "$@" > args; `+codexTurn)
+	turn, _, _ := drive(t, "codex", `[ "$1" = mcp ] && echo "[]" && exit; [ "$*" = "exec --help" ] && exit; echo "$@" > args; `+codexTurn)
 	turn.Model, turn.Effort = "gpt-6-luna", "xhigh"
 	if o := turn.Do(context.Background()); o.Status != proto.Ready {
 		t.Errorf("%+v", o)
