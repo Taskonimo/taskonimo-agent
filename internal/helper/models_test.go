@@ -47,8 +47,8 @@ func TestModels(t *testing.T) {
 			continue
 		}
 		say := func(out string, err error) string {
-			models, _ := a.models(context.Background(), func(_ context.Context, _ string, args ...string) (string, error) {
-				if strings.Join(args, " ") != c.args {
+			models, _ := a.models(context.Background(), func(_ context.Context, _ question, args ...string) (string, error) {
+				if got := strings.Join(args, " "); got != c.args && (a.Code != "muse" || got != "acp") {
 					t.Errorf("%s is asked with %q", a.Code, args)
 				}
 				return out, err
@@ -188,12 +188,49 @@ func TestModelsWishedMeanwhile(t *testing.T) {
 	}
 }
 
+// TestMuseOffers: before its first conversation Muse Code has no list. It only answers while its input is
+// open, and runs hooks of the person when it ends by itself.
+func TestMuseOffers(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "/of/the/person")
+	seen := t.TempDir()
+	script := `if [ "$1" = serve ]; then echo '{"jsonrpc":"2.0","id":"2","result":{"source":"bundledCatalog","models":[]}}'; exit; fi
+read -r a; read -r b; echo "$b" > '` + seen + `/asked'; pwd > '` + seen + `/pwd'; echo "$XDG_DATA_HOME $MUSE_NO_AUTO_UPDATE" > '` + seen + `/data'
+exec 3<&0; (cat <&3 >/dev/null; touch '` + seen + `/closed') &
+sleep 0.3; [ -e '` + seen + `/closed' ] && exit
+echo '{"jsonrpc":"2.0","method":"session/update","params":{}}'
+echo '%s'
+wait; touch '` + seen + `/ended'`
+	offer := `{"jsonrpc":"2.0","id":"taskonimo-open","result":{"sessionId":"s","configOptions":[{"id":"mode","category":"mode","options":[{"value":"allowAll"}]},{"id":"model","category":"model","currentValue":"muse-wonder-1.0","options":[{"value":"muse-wonder-1.0","name":"muse-wonder-1.0"},{"value":"muse-ember-1.1","name":"muse-ember-1.1"}]}]}}`
+	signedOut := `{"jsonrpc":"2.0","id":"taskonimo-open","error":{"code":-32000,"message":"log in to Muse before opening a session"}}`
+	for answer, want := range map[string]string{offer: "[{muse-wonder-1.0  false []} {muse-ember-1.1  false []}]", signedOut: "[]"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		models, err := museModels(ctx, askerOf(fakeProgram(t, "muse", fmt.Sprintf(script, answer)), os.Getenv("PATH")))
+		cancel()
+		if got := fmt.Sprint(models); err != nil || got != want {
+			t.Errorf("%s, %v\nwant %s", got, err, want)
+		}
+		dir := sh(t, seen, "cat pwd")
+		if data := sh(t, seen, "cat data"); data != dir+"/data 1" || !strings.Contains(sh(t, seen, "cat asked"), `"cwd":"`+dir+`"`) {
+			t.Errorf("asked in %s with the data in %s", dir, data)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("its data is still there: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if left := sh(t, seen, "ls"); left != "asked\ndata\npwd" {
+			t.Errorf("it came to an end of its own: %s", left)
+		}
+	}
+}
+
 // TestAskedInAnEmptyFolder: an agent does not see the project the helper was started from, and what it
 // started ends with it.
 func TestAskedInAnEmptyFolder(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", "")
-	out, err := askerOf(fakeProgram(t, "codex", `pwd; ls -A`), os.Getenv("PATH"))(context.Background(), "")
+	out, err := askerOf(fakeProgram(t, "codex", `pwd; ls -A`), os.Getenv("PATH"))(context.Background(), question{})
 	dir, more, _ := strings.Cut(out, "\n")
 	if err != nil || !strings.Contains(dir, "taskonimo-agent-") || more != "" {
 		t.Errorf("asked in %q with %q: %v", dir, more, err)
@@ -204,7 +241,7 @@ func TestAskedInAnEmptyFolder(t *testing.T) {
 	child := t.TempDir() + "/child"
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if _, err := askerOf(fakeProgram(t, "codex", `sleep 60 & echo $! > '`+child+`'; wait`), os.Getenv("PATH"))(ctx, ""); err == nil {
+	if _, err := askerOf(fakeProgram(t, "codex", `sleep 60 & echo $! > '`+child+`'; wait`), os.Getenv("PATH"))(ctx, question{}); err == nil {
 		t.Error("it was not ended")
 	}
 	raw, _ := os.ReadFile(child)
