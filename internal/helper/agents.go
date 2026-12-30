@@ -2,6 +2,8 @@ package helper
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,14 +41,23 @@ type Agent struct {
 // runner starts the program of an agent with arguments and answers its output.
 type runner func(ctx context.Context, args ...string) (string, error)
 
-// asker does the same with an input, which ends after it.
-type asker func(ctx context.Context, input string, args ...string) (string, error)
+// asker does the same with a question on the input.
+type asker func(ctx context.Context, q question, args ...string) (string, error)
+
+// askedIn becomes a JSON string.
+const askedIn = `"{the empty folder}"`
+
+type question struct {
+	input string // it ends after this, where askedIn stands for the empty folder,
+	until string // or, when given, only after a line of the answer with this in it
+	data  string // the variable that says where the agent keeps its data, to keep it for this question only
+}
 
 const checkTime = 30 * time.Second
 
 func runnerOf(program, path string) runner {
 	return func(ctx context.Context, args ...string) (string, error) {
-		return ask(ctx, program, path, "", "", args)
+		return ask(ctx, program, path, "", question{}, args)
 	}
 }
 
@@ -54,7 +65,7 @@ func runnerOf(program, path string) runner {
 // project, and an agent runs commands they name. It is not in the common temporary folder, where others
 // could put such settings above it.
 func askerOf(program, path string) asker {
-	return func(ctx context.Context, input string, args ...string) (string, error) {
+	return func(ctx context.Context, q question, args ...string) (string, error) {
 		cache, err := os.UserCacheDir()
 		if err != nil {
 			return "", err
@@ -67,21 +78,59 @@ func askerOf(program, path string) asker {
 			return "", err
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
-		return ask(ctx, program, path, dir, input, args)
+		return ask(ctx, program, path, dir, q, args)
 	}
 }
 
-func ask(ctx context.Context, program, path, dir, input string, args []string) (string, error) {
+func ask(ctx context.Context, program, path, dir string, q question, args []string) (string, error) {
 	cmd := exec.CommandContext(ctx, program, args...)
 	cmd.Dir, cmd.Env = dir, agentEnv(path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // it ends with all it started
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
-	if input != "" {
-		cmd.Stdin = strings.NewReader(input)
+	if q.data != "" {
+		cmd.Env = append(cmd.Env, q.data+"="+filepath.Join(dir, "data"))
 	}
-	out, err := cmd.Output()
-	return string(out), err
+	here, _ := json.Marshal(dir)
+	q.input = strings.ReplaceAll(q.input, askedIn, string(here))
+	var out answered
+	cmd.Stdout = &out
+	switch {
+	case q.until != "":
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			return "", err
+		}
+		out.until, out.in = q.until, in
+		if err := cmd.Start(); err != nil {
+			return "", err
+		}
+		_, _ = io.WriteString(in, q.input) // one that does not read it says so by its end
+		err = cmd.Wait()
+		return out.String(), err
+	case q.input != "":
+		cmd.Stdin = strings.NewReader(q.input)
+	}
+	err := cmd.Run()
+	return out.String(), err
+}
+
+// answered keeps what a program says and closes its input after the line it waits for.
+type answered struct {
+	strings.Builder
+	until string
+	in    io.Closer
+}
+
+func (a *answered) Write(p []byte) (int, error) {
+	n, err := a.Builder.Write(p)
+	if a.in != nil {
+		if _, rest, ok := strings.Cut(a.String(), a.until); ok && strings.Contains(rest, "\n") {
+			_ = a.in.Close()
+			a.in = nil
+		}
+	}
+	return n, err
 }
 
 // Agents in the order they are offered.

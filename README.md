@@ -185,7 +185,6 @@ What cannot be seen from here:
   model when a safety check flags a request: the turn ends with an error instead.
 - Kiro does not say whether its model uses the level.
 - Muse Code takes a model but no level.
-- Muse Code has no list of models until you have used it once.
 - "Open in terminal" opens the conversation with the model you use yourself.
 
 ## Questions and permissions

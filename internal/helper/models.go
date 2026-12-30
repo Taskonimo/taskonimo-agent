@@ -24,7 +24,7 @@ const maxModels = 200
 // have no part in it, and it leaves no conversation.
 func claudeModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 	const id = "taskonimo-models"
-	out, err := ask(ctx, `{"type":"control_request","request_id":"`+id+`","request":{"subtype":"list_models"}}`+"\n",
+	out, err := ask(ctx, question{input: `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"list_models"}}` + "\n"},
 		"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
 		"--strict-mcp-config", "--settings", `{"disableAllHooks":true}`, "--no-session-persistence")
 	if err != nil {
@@ -91,12 +91,13 @@ func claudeModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 }
 
 // museModels asks its server on stdio, which opens no conversation for this. It names levels too, but
-// "muse acp" takes none.
+// "muse acp" takes none. The server only knows the copy of the list Muse Code keeps, and there is none
+// until its first conversation: then museOffers asks.
 func museModels(ctx context.Context, ask asker) ([]proto.Model, error) {
-	out, err := ask(ctx, `{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"clientInfo":{"name":"taskonimo_agent","version":"1"},"capabilities":{}}}
+	out, err := ask(ctx, question{input: `{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"clientInfo":{"name":"taskonimo_agent","version":"1"},"capabilities":{}}}
 {"jsonrpc":"2.0","method":"initialized","params":{}}
 {"jsonrpc":"2.0","id":"2","method":"model/list","params":{}}
-`, "serve", "--no-session-log")
+`}, "serve", "--no-session-log")
 	if err != nil {
 		return nil, err
 	}
@@ -118,11 +119,39 @@ func museModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 			models = append(models, proto.Model{ID: m.ID, Name: m.Name, Efforts: []string{}})
 		}
 	}
+	if len(models) == 0 {
+		return museOffers(ctx, ask)
+	}
 	return models, nil
 }
 
+// museOffers opens a conversation, in which nothing is said, and takes the models it offers. Its data is
+// kept apart, so it is not among the conversations of the person. With --no-session-log Muse Code would
+// offer its default model only.
+func museOffers(ctx context.Context, ask asker) (models []proto.Model, err error) {
+	const id = `"id":"taskonimo-open"`
+	out, err := ask(ctx, question{until: id, data: "XDG_DATA_HOME", input: `{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"taskonimo-agent","version":"1"},"clientCapabilities":{}}}
+{"jsonrpc":"2.0",` + id + `,"method":"session/new","params":{"cwd":` + askedIn + `,"mcpServers":[]}}
+`}, "acp")
+	for line := range strings.Lines(out) {
+		var said struct {
+			ID     any        `json:"id"`
+			Result acpSession `json:"result"`
+		}
+		if json.Unmarshal([]byte(line), &said) != nil || said.ID != "taskonimo-open" {
+			continue
+		}
+		if option := said.Result.option("model"); option != nil {
+			for _, model := range option.values() {
+				models = append(models, proto.Model{ID: model, Efforts: []string{}})
+			}
+		}
+	}
+	return models, err
+}
+
 func codexModels(ctx context.Context, ask asker) ([]proto.Model, error) {
-	out, err := ask(ctx, "", "debug", "models")
+	out, err := ask(ctx, question{}, "debug", "models")
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +186,7 @@ func codexModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 var kiroEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 
 func kiroModels(ctx context.Context, ask asker) ([]proto.Model, error) {
-	out, err := ask(ctx, "", "chat", "--list-models", "--format", "json")
+	out, err := ask(ctx, question{}, "chat", "--list-models", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +210,7 @@ var antigravityModel = regexp.MustCompile(`(?m)^([a-z0-9][a-z0-9.-]*?)(?:-(low|m
 // antigravityModels: the command names every model with every level (gemini-x-high), a session takes the
 // two apart.
 func antigravityModels(ctx context.Context, ask asker) (models []proto.Model, err error) {
-	out, err := ask(ctx, "", "models")
+	out, err := ask(ctx, question{}, "models")
 	for _, m := range antigravityModel.FindAllStringSubmatch(out, -1) {
 		i := slices.IndexFunc(models, func(x proto.Model) bool { return x.ID == m[1] })
 		if i < 0 {
@@ -201,7 +230,7 @@ func antigravityModels(ctx context.Context, ask asker) (models []proto.Model, er
 var grokModel = regexp.MustCompile(`(?m)^\s+(?:[*-]\s+)?(grok[\w.:-]*)(?:\s|$)`)
 
 func grokModels(ctx context.Context, ask asker) (models []proto.Model, err error) {
-	out, err := ask(ctx, "", "models")
+	out, err := ask(ctx, question{}, "models")
 	_, list, _ := strings.Cut(out, "Available models:")
 	for _, m := range grokModel.FindAllStringSubmatch(list, -1) {
 		models = append(models, proto.Model{ID: m[1], Efforts: []string{}})
@@ -213,7 +242,7 @@ var openCodeModel = regexp.MustCompile(`(?m)^[\w.-]+/[\w./:@-]+$`)
 
 // openCodeModels asks a private server of OpenCode: the command alone would leave a service running.
 func openCodeModels(ctx context.Context, ask asker) (models []proto.Model, err error) {
-	out, err := ask(ctx, "", "models", "--standalone")
+	out, err := ask(ctx, question{}, "models", "--standalone")
 	for _, id := range openCodeModel.FindAllString(out, -1) {
 		models = append(models, proto.Model{ID: id, Efforts: []string{}})
 	}
