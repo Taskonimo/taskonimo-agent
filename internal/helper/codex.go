@@ -40,7 +40,11 @@ func (codex) command(t Turn) (args, env []string, stdin string, err error) {
 		set("model", t.Model)
 	}
 	if t.Effort != "" {
-		set("model_reasoning_effort", t.Effort)
+		if codexHasEffort(t) {
+			args = append(args, "--effort", t.Effort)
+		} else {
+			set("model_reasoning_effort", t.Effort)
+		}
 	}
 	if !t.Config.OwnMCPServers {
 		names, err := codexServers(t)
@@ -55,6 +59,15 @@ func (codex) command(t Turn) (args, env []string, stdin string, err error) {
 		args = append(args, "resume", t.Conversation)
 	}
 	return append(args, "-"), []string{tokenVariable + "=" + t.MCP.Token}, t.Prompt, nil
+}
+
+// codexHasEffort: newer versions have an option for the level and call the setting deprecated; versions
+// up to 0.170 at least do not start with that option.
+func codexHasEffort(t Turn) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), checkTime)
+	defer cancel()
+	help, err := runnerOf(t.Program, t.Path)(ctx, "exec", "--help")
+	return err == nil && strings.Contains(help, "--effort ")
 }
 
 // codexSchema is the answer in the strict form the service behind Codex takes: every field is
