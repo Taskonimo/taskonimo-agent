@@ -126,11 +126,14 @@ func museModels(ctx context.Context, ask asker) ([]proto.Model, error) {
 }
 
 // museOffers opens a conversation, in which nothing is said, and takes the models it offers. Its data is
-// kept apart, so it is not among the conversations of the person. With --no-session-log Muse Code would
-// offer its default model only.
+// kept apart, so it is not among the conversations of the person. It is killed after its answer, because at
+// an end of its own it would run the person's SessionEnd hooks; so that this does not cut off an update of
+// Muse Code, none begins here. With --no-session-log it would offer its default model only.
 func museOffers(ctx context.Context, ask asker) (models []proto.Model, err error) {
 	const id = `"id":"taskonimo-open"`
-	out, err := ask(ctx, question{until: id, data: "XDG_DATA_HOME", input: `{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"taskonimo-agent","version":"1"},"clientCapabilities":{}}}
+	ctx, cancel := context.WithTimeout(ctx, checkTime/3) // the lists of the other agents wait for this one
+	defer cancel()
+	out, err := ask(ctx, question{until: id, data: "XDG_DATA_HOME", env: []string{"MUSE_NO_AUTO_UPDATE=1"}, input: `{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"taskonimo-agent","version":"1"},"clientCapabilities":{}}}
 {"jsonrpc":"2.0",` + id + `,"method":"session/new","params":{"cwd":` + askedIn + `,"mcpServers":[]}}
 `}, "acp")
 	for line := range strings.Lines(out) {

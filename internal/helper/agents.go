@@ -49,8 +49,9 @@ const askedIn = `"{the empty folder}"`
 
 type question struct {
 	input string // it ends after this, where askedIn stands for the empty folder,
-	until string // or, when given, only after a line of the answer with this in it
+	until string // or, when given, stays open, and the program is killed after a line with this in it
 	data  string // the variable that says where the agent keeps its data, to keep it for this question only
+	env   []string
 }
 
 const checkTime = 30 * time.Second
@@ -88,6 +89,7 @@ func ask(ctx context.Context, program, path, dir string, q question, args []stri
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // it ends with all it started
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
+	cmd.Env = append(cmd.Env, q.env...)
 	if q.data != "" {
 		cmd.Env = append(cmd.Env, q.data+"="+filepath.Join(dir, "data"))
 	}
@@ -101,12 +103,14 @@ func ask(ctx context.Context, program, path, dir string, q question, args []stri
 		if err != nil {
 			return "", err
 		}
-		out.until, out.in = q.until, in
+		out.until, out.enough = q.until, func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		if err := cmd.Start(); err != nil {
 			return "", err
 		}
 		_, _ = io.WriteString(in, q.input) // one that does not read it says so by its end
-		err = cmd.Wait()
+		if err = cmd.Wait(); out.enough == nil {
+			err = nil
+		}
 		return out.String(), err
 	case q.input != "":
 		cmd.Stdin = strings.NewReader(q.input)
@@ -115,19 +119,19 @@ func ask(ctx context.Context, program, path, dir string, q question, args []stri
 	return out.String(), err
 }
 
-// answered keeps what a program says and closes its input after the line it waits for.
+// answered keeps what a program says and calls enough, once, after the line it waits for.
 type answered struct {
 	strings.Builder
-	until string
-	in    io.Closer
+	until  string
+	enough func()
 }
 
 func (a *answered) Write(p []byte) (int, error) {
 	n, err := a.Builder.Write(p)
-	if a.in != nil {
+	if a.enough != nil {
 		if _, rest, ok := strings.Cut(a.String(), a.until); ok && strings.Contains(rest, "\n") {
-			_ = a.in.Close()
-			a.in = nil
+			a.enough()
+			a.enough = nil
 		}
 	}
 	return n, err

@@ -188,20 +188,20 @@ func TestModelsWishedMeanwhile(t *testing.T) {
 	}
 }
 
-// TestMuseOffers: before its first conversation Muse Code has no list, and it only answers while its input
-// is open.
+// TestMuseOffers: before its first conversation Muse Code has no list. It only answers while its input is
+// open, and runs hooks of the person when it ends by itself.
 func TestMuseOffers(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "/of/the/person")
 	seen := t.TempDir()
 	script := `if [ "$1" = serve ]; then echo '{"jsonrpc":"2.0","id":"2","result":{"source":"bundledCatalog","models":[]}}'; exit; fi
-read -r a; read -r b; echo "$b" > '` + seen + `/asked'; pwd > '` + seen + `/pwd'; echo "$XDG_DATA_HOME" > '` + seen + `/data'
+read -r a; read -r b; echo "$b" > '` + seen + `/asked'; pwd > '` + seen + `/pwd'; echo "$XDG_DATA_HOME $MUSE_NO_AUTO_UPDATE" > '` + seen + `/data'
 exec 3<&0; (cat <&3 >/dev/null; touch '` + seen + `/closed') &
 sleep 0.3; [ -e '` + seen + `/closed' ] && exit
 echo '{"jsonrpc":"2.0","method":"session/update","params":{}}'
 echo '%s'
-wait`
+wait; touch '` + seen + `/ended'`
 	offer := `{"jsonrpc":"2.0","id":"taskonimo-open","result":{"sessionId":"s","configOptions":[{"id":"mode","category":"mode","options":[{"value":"allowAll"}]},{"id":"model","category":"model","currentValue":"muse-wonder-1.0","options":[{"value":"muse-wonder-1.0","name":"muse-wonder-1.0"},{"value":"muse-ember-1.1","name":"muse-ember-1.1"}]}]}}`
 	signedOut := `{"jsonrpc":"2.0","id":"taskonimo-open","error":{"code":-32000,"message":"log in to Muse before opening a session"}}`
 	for answer, want := range map[string]string{offer: "[{muse-wonder-1.0  false []} {muse-ember-1.1  false []}]", signedOut: "[]"} {
@@ -212,13 +212,16 @@ wait`
 			t.Errorf("%s, %v\nwant %s", got, err, want)
 		}
 		dir := sh(t, seen, "cat pwd")
-		if data := sh(t, seen, "cat data"); data != dir+"/data" || !strings.Contains(sh(t, seen, "cat asked"), `"cwd":"`+dir+`"`) {
+		if data := sh(t, seen, "cat data"); data != dir+"/data 1" || !strings.Contains(sh(t, seen, "cat asked"), `"cwd":"`+dir+`"`) {
 			t.Errorf("asked in %s with the data in %s", dir, data)
 		}
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Errorf("its data is still there: %v", err)
 		}
-		sh(t, seen, "rm closed")
+		time.Sleep(100 * time.Millisecond)
+		if left := sh(t, seen, "ls"); left != "asked\ndata\npwd" {
+			t.Errorf("it came to an end of its own: %s", left)
+		}
 	}
 }
 
