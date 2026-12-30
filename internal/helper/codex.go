@@ -41,7 +41,7 @@ func (codex) command(t Turn) (args, env []string, stdin string, err error) {
 	}
 	if t.Effort != "" {
 		if codexHasEffort(t) {
-			args = append(args, "--effort", t.Effort)
+			args = append(args, "--effort="+t.Effort)
 		} else {
 			set("model_reasoning_effort", t.Effort)
 		}
@@ -67,7 +67,7 @@ func codexHasEffort(t Turn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), checkTime)
 	defer cancel()
 	help, err := runnerOf(t.Program, t.Path)(ctx, "exec", "--help")
-	return err == nil && strings.Contains(help, "--effort ")
+	return err == nil && strings.Contains(help, "--effort <") // other options speak of it in their help
 }
 
 // codexSchema is the answer in the strict form the service behind Codex takes: every field is
