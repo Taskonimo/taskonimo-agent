@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -191,7 +192,11 @@ func TestModelsWishedMeanwhile(t *testing.T) {
 // TestMuseOffers: before its first conversation Muse Code has no list. It only answers while its input is
 // open, and runs hooks of the person when it ends by itself.
 func TestMuseOffers(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home, err := filepath.EvalSymlinks(t.TempDir()) // as pwd tells it; on macOS /var is a link
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
 	t.Setenv("XDG_CACHE_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "/of/the/person")
 	seen := t.TempDir()

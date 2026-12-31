@@ -292,6 +292,7 @@ func TestServiceFiles(t *testing.T) {
 	if err := errors.Join(os.WriteFile(program, []byte("#!/bin/sh\n"), 0o755), os.WriteFile(file, []byte(unit(program, Home(dir))), 0o644)); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir()) // it wants one, and a CI machine has none
 	if out, err := exec.Command("systemd-analyze", "--user", "verify", file).CombinedOutput(); err != nil || bytes.Contains(out, []byte(unitName)) {
 		t.Errorf("%v: %s", err, out)
 	}
